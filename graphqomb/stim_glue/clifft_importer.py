@@ -112,13 +112,11 @@ def clifft_text_to_pattern(  # ruff:ignore[too-many-arguments]
     merge_safe_ticks: bool = False,
     schedule_config: ScheduleConfig | None = None,
     schedule_timeout: int = 60,
-    sequence_mpp_legs: bool = False,
 ) -> StimImportResult:
     r"""Import Stim text extended with T and T_DAG into a GraphQOMB pattern.
 
     Import options are those of `clifft_text_to_ir`. schedule_config and
-    schedule_timeout select the pattern-level scheduler, and
-    sequence_mpp_legs orders the legs of each product ancilla, as in
+    schedule_timeout select the pattern-level scheduler as in
     `stim_circuit_to_pattern`. schedule_strategy is retained for compatibility
     and does not affect scheduling.
 
@@ -156,7 +154,6 @@ def clifft_text_to_pattern(  # ruff:ignore[too-many-arguments]
         ),
         schedule_config=schedule_config,
         schedule_timeout=schedule_timeout,
-        sequence_mpp_legs=sequence_mpp_legs,
     )
 
 
@@ -171,7 +168,6 @@ def clifft_file_to_pattern(  # ruff:ignore[too-many-arguments]
     merge_safe_ticks: bool = False,
     schedule_config: ScheduleConfig | None = None,
     schedule_timeout: int = 60,
-    sequence_mpp_legs: bool = False,
 ) -> StimImportResult:
     """Import a Stim file extended with T and T_DAG; see `clifft_text_to_pattern`.
 
@@ -190,5 +186,4 @@ def clifft_file_to_pattern(  # ruff:ignore[too-many-arguments]
         merge_safe_ticks=merge_safe_ticks,
         schedule_config=schedule_config,
         schedule_timeout=schedule_timeout,
-        sequence_mpp_legs=sequence_mpp_legs,
     )

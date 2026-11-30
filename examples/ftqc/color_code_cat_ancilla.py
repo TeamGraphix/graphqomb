@@ -35,28 +35,44 @@ cat nodes :math:`a_i` and connectors :math:`c_i`, all measured in X. For
     |                             |
     +------------- c4 ------------+
 
-Measuring the connectors leaves the cat nodes in a cat state. The parity of
-the cat outcomes is the outcome of the product. The parity of the connector
-outcomes is fixed, and the importer adds it as a parity check tagged
-``CAT_FLAG_TAG``. One fault on the ring flips this flag or reaches at most
-one data wire, in any CZ order. The legs follow the order of the ``MPP``
-targets, so the cat nodes of neighboring targets are neighbors on the ring.
+In the graph state, measuring the connectors projects the cat nodes onto a
+cat state. The parity of the cat outcomes is the outcome of the product. The
+parity of the connector outcomes is fixed, and the importer adds it as a
+parity check tagged ``CAT_FLAG_TAG``. One fault on the ring flips this flag
+or reaches at most one data wire, in any CZ order. The legs follow the order
+of the ``MPP`` targets, so the cat nodes of neighboring targets are neighbors
+on the ring.
+
+A schedule need not keep all cat nodes live at once. The feedforward of the
+import orders the measurements along the ring as :math:`a_1, c_1, a_2,
+\dots, a_w`, so the measurements of one ring take at least :math:`2w - 1`
+time slices. The time slices printed below show this cost.
 
 CZ order
 --------
 
 A fault spreads only through the CZ gates applied after it, so a fault
 distance belongs to a CZ order and not to the graph alone. The ``E`` commands
-of a pattern fix that order. The example compiles each experiment in four
-orders:
+of a pattern fix that order. The import builds the graph, and the schedule
+chooses the order. ``ir.mpp_legs`` lists the legs of each product and
+``ir.mpp_cat_rings`` the nodes of each ring, and
+``Scheduler.sequence_entanglement`` entangles chains of edges in the given
+order. The example compiles each experiment in these orders:
 
 - ``scheduler``: the default schedule, which leaves the edges of one time
   slice in no particular order.
-- ``targets``: the default schedule with ``sequence_mpp_legs=True``, which
-  entangles the legs of each ancilla node one per time slice in the order of
-  the ``MPP`` targets. The plaquettes list their qubits in cyclic order.
+- ``targets``, single ancillas only: the default schedule with the legs of
+  each product chained in the order of the ``MPP`` targets. The plaquettes
+  list their qubits in cyclic order.
+- ``ring first`` and ``legs first``, cat ancillas only: the default schedule
+  with the three edges of each cat node chained, its two ring edges before or
+  after its leg. ``legs first`` needs ``prepare_earlier=True``, because the
+  default schedule prepares some data nodes after a connector is measured.
 - ``sorted`` and ``random``: every node prepared first, then one CZ per time
   slice in sorted or shuffled edge order.
+
+Two edges are ordered only when they are in different time slices, so every
+chain lengthens the schedule.
 
 The single-ancilla values below belong to the orders tried here. Gate
 schedules chosen per plaquette color avoid the harmful hook errors in the
@@ -86,6 +102,11 @@ With single ancillas the fault distance is 2 and 3. With cat ancillas it is
 3 and 5, the code distance, in every CZ order tried. Without the flag checks
 the cat circuits are back at 2 and 3.
 
+The cat circuits take several times as many time slices as the
+single-ancilla ones in the default schedule, and each chain of edges adds
+more. The noise here has no idle term, so this cost does not enter the fault
+distance.
+
 A flag check detects one fault per ring. Two faults on the same ring can
 cancel in its flag and leave an error on several legs of that plaquette. At
 distance 5 the search finds no logical error of four mechanisms, so one flag
@@ -100,6 +121,7 @@ from graphqomb.stim_glue import CAT_FLAG_TAG, flag_detector_indices, stim_circui
 
 if TYPE_CHECKING or __package__:
     from ._support.color_code import (
+        cat_node_chains,
         memory_circuit,
         noisy_circuit,
         pattern_with_cz_order,
@@ -109,6 +131,7 @@ if TYPE_CHECKING or __package__:
     from ._support.fault_distance import drop_detectors, fault_distance_bounds
 else:
     from _support.color_code import (  # ruff:ignore[import-private-name]
+        cat_node_chains,
         memory_circuit,
         noisy_circuit,
         pattern_with_cz_order,
@@ -118,7 +141,12 @@ else:
     from _support.fault_distance import drop_detectors, fault_distance_bounds  # ruff:ignore[import-private-name]
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable, Sequence
+
     import stim
+
+    from graphqomb.pattern import Pattern
+    from graphqomb.stim_glue import StimImportIR
 
 DISTANCES = (3, 5)
 ROUNDS = 3
@@ -149,19 +177,31 @@ for distance, source in sources.items():
 
 
 # %%
+# Order chains of edges in the default schedule, then lower the graph to a pattern.
+def sequenced(
+    ir: "StimImportIR", chains: "Iterable[Sequence[tuple[int, int]]]", *, prepare_earlier: bool = False
+) -> "Pattern":
+    scheduler = ir.make_scheduler()
+    scheduler.solve_schedule()
+    scheduler.sequence_entanglement(chains, prepare_earlier=prepare_earlier)
+    return ir.to_pattern(scheduler).pattern
+
+
+# %%
 # Compile one experiment in several CZ orders.
 def noisy_circuits(source: "stim.Circuit", kind: Literal["single", "cat"]) -> dict[str, "stim.Circuit"]:
-    in_target_order = stim_circuit_to_pattern(source, mpp_ancilla=kind, sequence_mpp_legs=True)
-    circuits = {
-        "scheduler": noisy_circuit(stim_circuit_to_pattern(source, mpp_ancilla=kind).pattern),
-        "targets": noisy_circuit(in_target_order.pattern),
-    }
     ir = stim_circuit_to_ir(source, mpp_ancilla=kind)
+    patterns = {"scheduler": stim_circuit_to_pattern(source, mpp_ancilla=kind).pattern}
+    if kind == "single":
+        patterns["targets"] = sequenced(ir, ir.mpp_legs.values())
+    else:
+        patterns["ring first"] = sequenced(ir, cat_node_chains(ir, legs_first=False))
+        patterns["legs first"] = sequenced(ir, cat_node_chains(ir, legs_first=True), prepare_earlier=True)
     orders = {"sorted": sorted(ir.graph.edges)}
     orders.update({f"random {seed}": random_cz_order(ir, seed) for seed in range(RANDOM_ORDERS)})
     for name, order in orders.items():
-        circuits[name] = noisy_circuit(pattern_with_cz_order(ir, order))
-    return circuits
+        patterns[name] = pattern_with_cz_order(ir, order)
+    return {name: noisy_circuit(pattern) for name, pattern in patterns.items()}
 
 
 def describe(bounds: tuple[int, int]) -> str:
@@ -169,21 +209,28 @@ def describe(bounds: tuple[int, int]) -> str:
     return str(lower) if lower == upper else f"{lower}..{upper}"
 
 
+def row(label: str, values: dict[str, str]) -> str:
+    return f"  {label:20s}" + " | ".join(f"{name} {value}" for name, value in values.items())
+
+
 # %%
-# Fault distance per ancilla kind and CZ order. The flags of a compiled circuit are selected by their tag.
+# Time slices and fault distance per ancilla kind and CZ order. The flags of a compiled circuit are selected
+# by their tag.
 for distance, source in sources.items():
     single = noisy_circuits(source, "single")
     cat = noisy_circuits(source, "cat")
     flags = flag_detector_indices(cat["sorted"], CAT_FLAG_TAG)
     print(f"d={distance}: {len(flags)} of {cat['sorted'].num_detectors} detectors of the cat circuit are flag checks")
+    print(" time slices")
+    for label, circuits in (("single", single), ("cat", cat)):
+        print(row(label, {name: str(circuit.num_ticks) for name, circuit in circuits.items()}))
+    print(" fault distance")
     rows = {
         "single": single,
         "cat, flags ignored": {name: drop_detectors(circuit, CAT_FLAG_TAG) for name, circuit in cat.items()},
         "cat": cat,
     }
-    print(f"  {'ancilla':20s}" + "".join(f"{name:>11s}" for name in cat))
     for label, circuits in rows.items():
-        values = "".join(f"{describe(fault_distance_bounds(circuit)):>11s}" for circuit in circuits.values())
-        print(f"  {label:20s}{values}")
+        print(row(label, {name: describe(fault_distance_bounds(circuit)) for name, circuit in circuits.items()}))
 
 # %%

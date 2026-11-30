@@ -246,26 +246,15 @@ def test_clifft_import_reads_the_mpp_ancilla_tag_and_target_order() -> None:
     for t_mode in ("measurement", "injection"):
         ir = clifft_text_to_ir(text, t_mode=t_mode, mpp_ancilla="cat")
         assert ir.feedforward.parity_check_tags == [CAT_FLAG_TAG]
-        assert len({ancilla for ancilla, _ in ir.mpp_legs[0]}) == 3
+        assert set(ir.mpp_cat_rings) == {0}
+        assert ir.mpp_cat_rings[0].cat_nodes == tuple(ancilla for ancilla, _ in ir.mpp_legs[0])
         assert [ancilla for ancilla, _ in ir.mpp_legs[1]] == [ir.record_to_node[1]] * 3
         scheduler = ir.make_scheduler()
         assert scheduler.solve_schedule()
-        ir.sequence_mpp_legs(scheduler)
-        ir.to_pattern(scheduler)
+        # The legs of the ring are on different cat nodes, whose data nodes the schedule prepares late.
+        scheduler.sequence_entanglement(ir.mpp_legs.values(), prepare_earlier=True)
+        result = ir.to_pattern(scheduler)
 
-
-@pytest.mark.parametrize("t_mode", ["measurement", "injection"])
-def test_clifft_pattern_entry_points_sequence_mpp_legs_on_request(
-    tmp_path: Path, t_mode: Literal["measurement", "injection"]
-) -> None:
-    text = "RX 0\nT 0\nTICK\nMPP Z2*Z0*Z1"
-    path = tmp_path / "circuit.stim"
-    path.write_text(text, encoding="utf-8")
-
-    for result in (
-        clifft_text_to_pattern(text, t_mode=t_mode, sequence_mpp_legs=True),
-        clifft_file_to_pattern(path, t_mode=t_mode, sequence_mpp_legs=True),
-    ):
         slices: dict[frozenset[int], int] = {}
         time = 0
         for command in result.pattern.commands:
@@ -273,6 +262,8 @@ def test_clifft_pattern_entry_points_sequence_mpp_legs_on_request(
                 time += 1
             elif isinstance(command, E):
                 slices[frozenset(command.nodes)] = time
-        times = [slices[frozenset(leg)] for leg in result.mpp_legs[0]]
-        assert len(times) == 3
-        assert times == sorted(set(times))
+        for legs in result.mpp_legs.values():
+            times = [slices[frozenset(leg)] for leg in legs]
+            assert len(times) == 3
+            assert times == sorted(set(times))
+        assert result.mpp_cat_rings == ir.mpp_cat_rings

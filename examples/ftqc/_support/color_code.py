@@ -140,6 +140,24 @@ def random_cz_order(ir: StimImportIR, seed: int) -> list[tuple[int, int]]:
     return [edges[index] for index in np.random.default_rng(seed).permutation(len(edges))]
 
 
+def cat_node_chains(ir: StimImportIR, *, legs_first: bool) -> list[list[tuple[int, int]]]:
+    r"""Chain the three edges of every cat node: its two ring edges and its leg.
+
+    Returns
+    -------
+    `list`\[`list`\[`tuple`\[`int`, `int`\]\]\]
+        One chain per cat node for ``Scheduler.sequence_entanglement``, with
+        the leg before the ring edges if legs_first and after them otherwise.
+    """
+    chains: list[list[tuple[int, int]]] = []
+    for record, ring in ir.mpp_cat_rings.items():
+        for position, leg in enumerate(ir.mpp_legs[record]):
+            cat_node = ring.cat_nodes[position]
+            ring_edges = [(ring.connectors[position - 1], cat_node), (cat_node, ring.connectors[position])]
+            chains.append([leg, *ring_edges] if legs_first else [*ring_edges, leg])
+    return chains
+
+
 def pattern_with_cz_order(ir: StimImportIR, edge_order: Sequence[tuple[int, int]]) -> Pattern:
     """Lower an imported IR with one CZ per time slice, in the given order.
 

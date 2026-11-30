@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 import stim
 
-from graphqomb.stim_glue import rewrite_syndrome_rounds, stim_circuit_to_pattern, stim_compile
+from graphqomb.stim_glue import rewrite_syndrome_rounds, stim_circuit_to_ir, stim_circuit_to_pattern, stim_compile
 from graphqomb.stim_glue._t_gates import parse_t_circuit
 
 if TYPE_CHECKING:
@@ -282,6 +282,52 @@ def test_data_gate_moves_probe_support_before_phase_check_rejects_residual_phase
     assert result.circuit == source
 
 
+@pytest.mark.parametrize(
+    ("interactions", "readout", "expected"),
+    [
+        ("CX 2 4\nCX 0 4\nCX 3 4\nCX 1 4", "M 4", "MPP Z2*Z0*Z3*Z1"),
+        ("CX 2 4 0 4 3 4 1 4", "M 4", "MPP Z2*Z0*Z3*Z1"),
+        ("CX 1 4\nCX 0 4", "M !4", "MPP !Z1*Z0"),  # the sign stays on the first target
+        ("CX 3 4\nCX 2 4\nCX 3 4\nCX 0 4", "M 4", "MPP Z2*Z0"),  # the repeated factor cancels
+    ],
+)
+def test_mpp_targets_follow_the_order_of_the_probe_interactions(interactions: str, readout: str, expected: str) -> None:
+    source = stim.Circuit(f"R 4\n{interactions}\n{readout}")
+    result = rewrite_syndrome_rounds(source)
+
+    assert result.rewritten_rounds == 1
+    assert [str(inst) for inst in result.circuit if inst.name == "MPP"] == [expected]
+
+
+def test_mpp_targets_list_support_moved_by_a_data_gate_last() -> None:
+    # The probe meets qubit 1 only; the data CZ then extends its product to qubit 0.
+    result = rewrite_syndrome_rounds(stim.Circuit("RX 2\nCX 2 1\nCZ 1 0\nMX 2"))
+
+    assert [str(inst) for inst in result.circuit if inst.name == "MPP"] == ["MPP X1*Z0"]
+
+
+def test_interacting_probe_products_follow_the_order_of_first_contact() -> None:
+    # Qubit 1 meets a probe before qubit 0 does.
+    source = stim.Circuit("RX 2\nR 3\nCX 2 3\nCX 1 3\nCX 0 2\nCX 2 0 3 1\nCX 2 3\nM 3\nMX 2")
+    result = rewrite_syndrome_rounds(source, interacting_probes=True)
+
+    assert result.rewritten_rounds == 1
+    assert [str(inst) for inst in result.circuit if inst.name == "MPP"] == ["MPP Z1*Z0 X1*X0"]
+    _assert_interacting_instrument(str(source), [0, 1])
+
+
+def test_imported_legs_follow_the_interaction_order_of_the_rewritten_probe() -> None:
+    coordinates = "".join(f"QUBIT_COORDS({qubit}, 0) {qubit}\n" for qubit in range(4))
+    extraction = "R 4\nTICK\nCX 2 4\nTICK\nCX 0 4\nTICK\nCX 3 4\nTICK\nCX 1 4\nTICK\nM 4\n"
+    source = stim.Circuit(f"{coordinates}R 0 1 2 3\nTICK\n{extraction}DETECTOR rec[-1]\nTICK\nM 0 1 2 3")
+    result = rewrite_syndrome_rounds(source)
+    assert result.rewritten_rounds == 1
+
+    ir = stim_circuit_to_ir(result.circuit)
+
+    assert [round(ir.graph.coordinates[data][0]) for _, data in ir.mpp_legs[0]] == [2, 0, 3, 1]
+
+
 def _assert_interacting_instrument(text: str, data: list[int]) -> None:
     source = stim.Circuit(text)
     result = rewrite_syndrome_rounds(source, interacting_probes=True)
@@ -330,8 +376,9 @@ def test_superdense_pair_becomes_products_with_pauli_feedback() -> None:
     assert [str(inst) for inst in result.circuit if inst.name == "CX"] == ["CX rec[-2] 1"]
     # Two data qubits per probe: the same record still kicks back an X on one probe's pair.
     plaquette = rewrite_syndrome_rounds(stim.Circuit(_SUPERDENSE_PLAQUETTE), interacting_probes=True)
+    # The targets follow the order in which the data qubits first meet a probe: 0 and 2, then 1 and 3.
     assert [str(inst) for inst in plaquette.circuit if inst.name != "TICK"] == [
-        "MPP Z0*Z1*Z2*Z3 X0*X1*X2*X3",
+        "MPP Z0*Z2*Z1*Z3 X0*X2*X1*X3",
         "CX rec[-2] 2 rec[-2] 3",
     ]
 

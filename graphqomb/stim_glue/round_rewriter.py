@@ -119,6 +119,16 @@ def rewrite_syndrome_rounds(  # ruff: ignore[complex-structure, too-many-branche
     vector are preserved for arbitrary block input. Only closed probe outputs
     are discarded. This is a structural compilation policy, not inference of
     the intended logical subsystem. Existing MPPs are barriers, not optimized.
+
+    The targets of each emitted MPP are listed in the order in which its probe
+    interacts with the data qubits. With interacting_probes, where several
+    probes measure one product, the order is that in which the data qubits
+    first share a gate with any probe of the window. A factor that only a
+    data gate moved onto its qubit follows these in ascending qubit order.
+    The importer reads this order as the leg order of the product, see
+    `StimImportIR.mpp_legs`. The rewrite preserves the ideal instrument, not
+    the way a fault spreads in the source extraction circuit.
+
     Coordinates of eliminated probes are removed only if no operation or
     Pauli observable anywhere in the rewritten circuit still references them.
     T and T_DAG transport gates are barriers and are copied unchanged.
@@ -311,6 +321,8 @@ def _extract_layer(  # ruff: ignore[complex-structure, too-many-branches, too-ma
     prepared: dict[int, str] = {}
     pointer: dict[int, stim.PauliString] = {}
     products = {a: stim.PauliString(width) for a in candidates}
+    # Data qubits of each probe in the order of its interactions with them.
+    contacts: dict[int, list[int]] = {a: [] for a in candidates}
     # data qubit -> probes whose product currently acts on it; conjugation by a
     # data gate and factor multiplication only touch a few qubits, so every
     # product update below is proportional to the gate's locality, not to the
@@ -380,6 +392,8 @@ def _extract_layer(  # ruff: ignore[complex-structure, too-many-branches, too-ma
                 if pulled.commutes(stim.PauliString(prepared[a])):
                     return None, set(), "probe preparation not transverse to control"
                 d = qubits[1] if qubits[0] == a else qubits[0]
+                if d not in contacts[a]:
+                    contacts[a].append(d)
                 factor = stim.PauliString(width)
                 factor[d] = data_axis
                 factor_d = factor[d]
@@ -416,11 +430,7 @@ def _extract_layer(  # ruff: ignore[complex-structure, too-many-branches, too-ma
             continue
         p = products[a]
         negative = (p.sign == -1) ^ target.is_inverted_result_target
-        mpp_targets: list[stim.GateTarget] = []
-        for q in p.pauli_indices():
-            if mpp_targets:
-                mpp_targets.append(stim.target_combiner())
-            mpp_targets.append(stim.target_pauli(q, "_XYZ"[p[q]], invert=negative and not mpp_targets))
+        mpp_targets = _product_targets(p, contacts[a], negative=negative)
         result.append(
             (stim.CircuitInstruction("MPP", mpp_targets, tag=readout.tag), source_count, [source_count + index])
         )
@@ -594,17 +604,57 @@ def _without_probes(inst: stim.CircuitInstruction, probes: frozenset[int]) -> st
     return stim.CircuitInstruction(inst.name, keep, inst.gate_args_copy(), tag=inst.tag) if keep else None
 
 
-def _product_instruction(
-    product: stim.PauliString, qubits: Sequence[int], *, negative: bool
-) -> stim.CircuitInstruction:
+def _product_targets(
+    product: stim.PauliString,
+    contacts: Sequence[int],
+    *,
+    negative: bool,
+    qubits: Sequence[int] | None = None,
+) -> list[stim.GateTarget]:
+    """List the MPP targets of a Pauli product in the order of the probe interactions.
+
+    contacts lists qubit positions of the product in the order in which the
+    probes meet them. Their factors come first, in that order. The other
+    factors, which only a data gate moved onto their qubits, follow in
+    ascending order. qubits maps a position of the product to the qubit of
+    its target; by default the position is the qubit.
+
+    Returns
+    -------
+    list[stim.GateTarget]
+        Targets joined by combiners, with the sign on the first one.
+    """
+    rank = {position: index for index, position in enumerate(contacts)}
     targets: list[stim.GateTarget] = []
-    for local_qubit in product.pauli_indices():
+    for position in sorted(product.pauli_indices(), key=lambda index: (rank.get(index, len(rank)), index)):
         if targets:
             targets.append(stim.target_combiner())
-        targets.append(
-            stim.target_pauli(qubits[local_qubit], "_XYZ"[product[local_qubit]], invert=negative and not targets)
-        )
-    return stim.CircuitInstruction("MPP", targets)
+        qubit = position if qubits is None else qubits[position]
+        targets.append(stim.target_pauli(qubit, "_XYZ"[product[position]], invert=negative and not targets))
+    return targets
+
+
+def _first_probe_contacts(
+    operations: Iterable[stim.CircuitInstruction], probes: frozenset[int], local: Mapping[int, int]
+) -> list[int]:
+    """List the non-probe qubits in the order in which they first share a gate with a probe.
+
+    Returns
+    -------
+    list[int]
+        Local positions of those qubits.
+    """
+    contacts: list[int] = []
+    for inst in operations:
+        if inst.name in _RESETS or not stim.gate_data(inst.name).is_two_qubit_gate:
+            continue
+        targets = inst.targets_copy()
+        for start in range(0, len(targets), 2):
+            pair = [target.value for target in targets[start : start + 2]]
+            if probes.isdisjoint(pair):
+                continue
+            contacts.extend(local[qubit] for qubit in pair if qubit not in probes and local[qubit] not in contacts)
+    return contacts
 
 
 def _extract_interacting_window(  # ruff: ignore[complex-structure, too-many-branches, too-many-statements, too-many-locals, too-many-return-statements]
@@ -656,6 +706,7 @@ def _extract_interacting_window(  # ruff: ignore[complex-structure, too-many-bra
     width = len(qubits)
     record_count = len(measured)
     probe_offsets = [offset for offset, (qubit, _, _) in enumerate(measured) if qubit in probes]
+    contacts = _first_probe_contacts(operations, probes, local)
 
     # Both circuits end by resetting the probes, whose outputs are discarded.
     tail = stim.Circuit()
@@ -692,7 +743,8 @@ def _extract_interacting_window(  # ruff: ignore[complex-structure, too-many-bra
         if any(product[local[probe]] for probe in probes if local[probe] < len(product)):
             return None, "probe product acts on a probe"
         # The flow sign already includes an inverted readout target.
-        products.append(_product_instruction(product, qubits, negative=_flow_is_negative(flow)))
+        targets = _product_targets(product, contacts, negative=_flow_is_negative(flow), qubits=qubits)
+        products.append(stim.CircuitInstruction("MPP", targets))
 
     body: list[stim.CircuitInstruction] = []
     for inst in suffix:

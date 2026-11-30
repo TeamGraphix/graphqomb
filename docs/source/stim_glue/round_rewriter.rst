@@ -114,6 +114,22 @@ The implementation flattens repeats, uses packed Stim Pauli strings per probe,
 and checks pairwise commutation within each window. Its storage includes the
 flattened input and output; it is not a bounded-memory streaming interface.
 
+Target order
+------------
+
+The targets of each emitted ``MPP`` are listed in the order in which its
+probe interacts with the data qubits, so ``R 4; CX 2 4; CX 0 4; CX 3 4;
+CX 1 4; M 4`` becomes ``MPP Z2*Z0*Z3*Z1``. With ``interacting_probes=True``,
+where several probes measure one product, the order is that in which the
+data qubits first share a gate with any probe of the window. A factor that
+only a data gate moved onto its qubit follows these in ascending qubit order.
+
+The importer reads the target order as the order of the legs of the product
+in ``StimImportIR.mpp_legs``. It does not schedule them in that order; see
+the importer's section on entanglement order. The rewrite preserves the
+ideal instrument of the window. It does not preserve the way a fault spreads
+in the source extraction circuit, where the probe is a physical qubit.
+
 Migration from the previous rewriter
 -------------------------------------
 

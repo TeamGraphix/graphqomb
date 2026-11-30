@@ -12,6 +12,7 @@ import pytest
 import stim
 
 from examples.ftqc._support.color_code import (
+    cat_node_chains,
     memory_circuit,
     noisy_circuit,
     pattern_with_cz_order,
@@ -22,6 +23,8 @@ from examples.ftqc._support.fault_distance import drop_detectors, error_mechanis
 from graphqomb.stim_glue import CAT_FLAG_TAG, flag_detector_indices, stim_circuit_to_ir, stim_circuit_to_pattern
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable, Sequence
+
     from graphqomb.stim_glue import StimImportIR
 
 
@@ -198,20 +201,63 @@ def test_default_schedule_keeps_the_distance_with_cat_ancillas() -> None:
     assert fault_distance_bounds(cat) == (3, 3)
 
 
-def _sequenced(source: stim.Circuit, kind: Literal["single", "cat"] = "single") -> stim.Circuit:
-    """Compile with the legs of each ancilla node entangled in the order of the MPP targets."""
-    ir = stim_circuit_to_ir(source, mpp_ancilla=kind)
+def _sequenced(
+    ir: StimImportIR, chains: Iterable[Sequence[tuple[int, int]]], *, prepare_earlier: bool = False
+) -> stim.Circuit:
+    """Compile with the default schedule after entangling each chain of edges in order."""
     scheduler = ir.make_scheduler()
     assert scheduler.solve_schedule()
-    ir.sequence_mpp_legs(scheduler)
+    scheduler.sequence_entanglement(chains, prepare_earlier=prepare_earlier)
     return noisy_circuit(ir.to_pattern(scheduler).pattern)
 
 
-def test_target_order_schedule_keeps_the_distance_with_cat_ancillas() -> None:
+def _in_target_order(source: stim.Circuit) -> stim.Circuit:
+    """Compile with the legs of each single ancilla entangled in the order of the MPP targets."""
+    ir = stim_circuit_to_ir(source)
+    return _sequenced(ir, ir.mpp_legs.values())
+
+
+def test_single_ancillas_in_target_order_lose_the_color_code_distance() -> None:
     source = memory_circuit(triangular_color_code(3), 2)
 
-    assert fault_distance_bounds(_sequenced(source)) == (2, 2)
-    assert fault_distance_bounds(_sequenced(source, "cat")) == (3, 3)
+    assert fault_distance_bounds(_in_target_order(source)) == (2, 2)
+
+
+def test_cat_node_chains_order_the_three_edges_of_every_cat_node() -> None:
+    ir = stim_circuit_to_ir(memory_circuit(triangular_color_code(3), 1), mpp_ancilla="cat")
+    ring_edges = {frozenset(edge) for ring in ir.mpp_cat_rings.values() for edge in ring.edges}
+    legs = {frozenset(leg) for record in ir.mpp_cat_rings for leg in ir.mpp_legs[record]}
+
+    for legs_first in (False, True):
+        chains = cat_node_chains(ir, legs_first=legs_first)
+
+        assert len(chains) == len(legs)
+        chained = [frozenset(edge) for chain in chains for edge in chain]
+        assert len(chained) == len(set(chained))
+        assert set(chained) == ring_edges | legs
+        for chain in chains:
+            (cat_node,) = set.intersection(*(set(edge) for edge in chain))
+            assert set(map(frozenset, chain)) == {
+                frozenset((cat_node, other)) for other in ir.graph.neighbors(cat_node)
+            }
+            assert [frozenset(edge) in legs for edge in chain] == (
+                [True, False, False] if legs_first else [False] * 2 + [True]
+            )
+
+
+@pytest.mark.parametrize("legs_first", [False, True])
+def test_cat_ancillas_keep_the_distance_three_with_the_edges_of_each_cat_node_chained(legs_first: bool) -> None:
+    ir = stim_circuit_to_ir(memory_circuit(triangular_color_code(3), 2), mpp_ancilla="cat")
+    chains = cat_node_chains(ir, legs_first=legs_first)
+    if legs_first:
+        # The default schedule prepares some data nodes after a connector of their ring is measured.
+        with pytest.raises(ValueError, match="prepare_earlier=True"):
+            _sequenced(ir, chains)
+
+    circuit = _sequenced(ir, chains, prepare_earlier=legs_first)
+
+    assert fault_distance_bounds(circuit) == (3, 3)
+    assert fault_distance_bounds(drop_detectors(circuit, CAT_FLAG_TAG)) == (2, 2)
 
 
 def _rotated_surface_code_memory(distance: int, rounds: int, *, hooks_cross_logicals: bool) -> stim.Circuit:
@@ -257,8 +303,8 @@ def test_single_ancillas_keep_the_surface_code_distance_when_the_target_order_fi
     unfitting = _rotated_surface_code_memory(distance, 2, hooks_cross_logicals=False)
     assert stim.Circuit(str(fitting)).detector_error_model().num_errors == 0
 
-    assert fault_distance_bounds(_sequenced(fitting)) == (distance, distance)
-    assert fault_distance_bounds(_sequenced(unfitting)) == ((distance + 1) // 2, (distance + 1) // 2)
+    assert fault_distance_bounds(_in_target_order(fitting)) == (distance, distance)
+    assert fault_distance_bounds(_in_target_order(unfitting)) == ((distance + 1) // 2, (distance + 1) // 2)
 
 
 def test_pattern_with_cz_order_applies_one_cz_per_slice_in_order() -> None:
