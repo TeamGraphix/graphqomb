@@ -147,7 +147,12 @@ def rewrite_syndrome_rounds(  # ruff: ignore[complex-structure, too-many-branche
         Pauli gates controlled by the probe records. The rewrite is emitted
         only if its stabilizer flows and those of the source window generate
         the same group, so it preserves the same instrument. Probes with a
-        deterministic record are not extracted. By default False.
+        deterministic record are not extracted. A window that also resets
+        a data qubit is retained, because the products are emitted at the
+        window input, before that reset; the first round of a memory
+        experiment is such a window unless a boundary such as ``MPAD``
+        separates it from the data resets. Every emitted MPP keeps the tag
+        of the readout it replaces. By default False.
 
     Returns
     -------
@@ -688,13 +693,13 @@ def _extract_interacting_window(  # ruff: ignore[complex-structure, too-many-bra
         if inst.name == "OBSERVABLE_INCLUDE" and any(not t.is_measurement_record_target for t in inst.targets_copy()):
             return None, "Pauli-target observable boundary"
     reset_qubits = {t.value for inst in suffix if inst.name in _RESETS for t in inst.targets_copy()}
-    # (qubit, axis, inverted) per source record of the group.
+    # (qubit, axis, inverted, tag of the readout instruction) per source record of the group.
     measured = [
-        (t.value, _MEASUREMENTS[inst.name], t.is_inverted_result_target)
+        (t.value, _MEASUREMENTS[inst.name], t.is_inverted_result_target, inst.tag)
         for inst in readouts
         for t in inst.targets_copy()
     ]
-    measured_qubits = [qubit for qubit, _, _ in measured]
+    measured_qubits = [qubit for qubit, *_ in measured]
     probes = frozenset(reset_qubits & set(measured_qubits) & closed)
     if not probes:
         return None, ""
@@ -705,7 +710,7 @@ def _extract_interacting_window(  # ruff: ignore[complex-structure, too-many-bra
     local = {qubit: position for position, qubit in enumerate(qubits)}
     width = len(qubits)
     record_count = len(measured)
-    probe_offsets = [offset for offset, (qubit, _, _) in enumerate(measured) if qubit in probes]
+    probe_offsets = [offset for offset, (qubit, *_) in enumerate(measured) if qubit in probes]
     contacts = _first_probe_contacts(operations, probes, local)
 
     # Both circuits end by resetting the probes, whose outputs are discarded.
@@ -744,7 +749,8 @@ def _extract_interacting_window(  # ruff: ignore[complex-structure, too-many-bra
             return None, "probe product acts on a probe"
         # The flow sign already includes an inverted readout target.
         targets = _product_targets(product, contacts, negative=_flow_is_negative(flow), qubits=qubits)
-        products.append(stim.CircuitInstruction("MPP", targets))
+        # The product keeps the tag of the readout it replaces, as in `_extract_layer`.
+        products.append(stim.CircuitInstruction("MPP", targets, tag=measured[offset][3]))
 
     body: list[stim.CircuitInstruction] = []
     for inst in suffix:
@@ -752,11 +758,13 @@ def _extract_interacting_window(  # ruff: ignore[complex-structure, too-many-bra
         if retained is not None:
             body.append(retained)
     finals = [
-        stim.CircuitInstruction(_READOUT_NAMES[axis], [stim.target_inv(qubit) if inverted else stim.GateTarget(qubit)])
-        for qubit, axis, inverted in measured
+        stim.CircuitInstruction(
+            _READOUT_NAMES[axis], [stim.target_inv(qubit) if inverted else stim.GateTarget(qubit)], tag=tag
+        )
+        for qubit, axis, inverted, tag in measured
         if qubit not in probes
     ]
-    order = (*probe_offsets, *(offset for offset, (qubit, _, _) in enumerate(measured) if qubit not in probes))
+    order = (*probe_offsets, *(offset for offset, (qubit, *_) in enumerate(measured) if qubit not in probes))
     emitted_of = {offset: emitted for emitted, offset in enumerate(order)}
 
     def candidate(feedback: Sequence[stim.CircuitInstruction]) -> stim.Circuit:

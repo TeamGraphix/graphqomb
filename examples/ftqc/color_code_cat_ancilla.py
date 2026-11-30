@@ -44,9 +44,12 @@ of the ``MPP`` targets, so the cat nodes of neighboring targets are neighbors
 on the ring.
 
 A schedule need not keep all cat nodes live at once. The feedforward of the
-import orders the measurements along the ring as :math:`a_1, c_1, a_2,
-\dots, a_w`, so the measurements of one ring take at least :math:`2w - 1`
-time slices. The time slices printed below show this cost.
+import is the wire flow :math:`a_i \to c_i \to a_{i+1}` along the ring,
+without its X corrections on X-measured nodes, which change no outcome. It
+orders the cat nodes as :math:`a_1, \dots, a_w`, and each connector
+:math:`c_i` before :math:`c_{i+1}` and before the data node of leg
+:math:`i+1`, so the measurements of one ring take at least :math:`w` time
+slices. The time slices printed below show this cost.
 
 Imported graph
 --------------
@@ -76,8 +79,9 @@ order. The example compiles each experiment in these orders:
   list their qubits in cyclic order.
 - ``ring first`` and ``legs first``, cat ancillas only: the default schedule
   with the three edges of each cat node chained, its two ring edges before or
-  after its leg. ``legs first`` needs ``prepare_earlier=True``, because the
-  default schedule prepares some data nodes after a connector is measured.
+  after its leg. Both need ``prepare_earlier=True``, because the default
+  schedule prepares some nodes after the time slice in which a chain
+  entangles them.
 - ``sorted`` and ``random``: every node prepared first, then one CZ per time
   slice in sorted or shuffled edge order.
 
@@ -112,10 +116,9 @@ With single ancillas the fault distance is 2 and 3. With cat ancillas it is
 3 and 5, the code distance, in every CZ order tried. Without the flag checks
 the cat circuits are back at 2 and 3.
 
-The cat circuits take several times as many time slices as the
-single-ancilla ones in the default schedule, and each chain of edges adds
-more. The noise here has no idle term, so this cost does not enter the fault
-distance.
+The cat circuits take up to twice as many time slices as the single-ancilla
+ones in the default schedule, and each chain of edges adds more. The noise
+here has no idle term, so this cost does not enter the fault distance.
 
 A flag check detects one fault per ring. Two faults on the same ring can
 cancel in its flag and leave an error on several legs of that plaquette. At
@@ -227,7 +230,7 @@ def noisy_circuits(source: "stim.Circuit", kind: Literal["single", "cat"]) -> di
     if kind == "single":
         patterns["targets"] = sequenced(ir, ir.mpp_legs.values())
     else:
-        patterns["ring first"] = sequenced(ir, cat_node_chains(ir, legs_first=False))
+        patterns["ring first"] = sequenced(ir, cat_node_chains(ir, legs_first=False), prepare_earlier=True)
         patterns["legs first"] = sequenced(ir, cat_node_chains(ir, legs_first=True), prepare_earlier=True)
     orders = {"sorted": sorted(ir.graph.edges)}
     orders.update({f"random {seed}": random_cz_order(ir, seed) for seed in range(RANDOM_ORDERS)})
@@ -236,8 +239,10 @@ def noisy_circuits(source: "stim.Circuit", kind: Literal["single", "cat"]) -> di
     return {name: noisy_circuit(pattern) for name, pattern in patterns.items()}
 
 
-def describe(bounds: tuple[int, int]) -> str:
+def describe(bounds: tuple[int, int | None]) -> str:
     lower, upper = bounds
+    if upper is None:
+        return f">={lower}"
     return str(lower) if lower == upper else f"{lower}..{upper}"
 
 

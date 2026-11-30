@@ -16,7 +16,7 @@ import pytest
 from scipy.sparse import csr_array
 
 from graphqomb.command import TICK, E, M
-from graphqomb.common import Axis, AxisMeasBasis, Sign
+from graphqomb.common import Axis, AxisMeasBasis, Sign, determine_pauli_axis
 from graphqomb.feedforward import inverse_dag_from_dag
 from graphqomb.graphstate import odd_neighbors
 from graphqomb.noise_model import DepolarizingNoiseModel, MeasurementFlipNoiseModel
@@ -2348,6 +2348,10 @@ def test_mpp_cat_ancilla_preserves_hermitian_product_sign(y_foliation: YFoliatio
         pytest.param(("Y0*Y1*Y2*Y3", "Y2*Y3"), id="two-yy-overlaps"),
         pytest.param(("Z0*X1*Z2", "X0*Z1*Z2*Z3"), id="twisted-ancilla-pair"),
         pytest.param(("!Y0*Y1*Z2", "Y1*Y2*X0"), id="signed-yy-overlap"),
+        # Each product lists its X factor before a Z factor on the qubit where the other has its X factor.
+        pytest.param(("X0*Z1*Z2", "X1*Z0*Z3"), id="x-before-z-in-both-products"),
+        pytest.param(("X0*Z1*X2*Z3", "Z0*X1*Z2*X3"), id="alternating-products"),
+        pytest.param(("Y1*X4*Z0*Z2", "Z0*Z3*X2*Z1"), id="y-factor-before-z"),
     ],
 )
 def test_mpp_cat_ancilla_rounds_stay_deterministic(products: tuple[str, ...], y_foliation: YFoliation) -> None:
@@ -2442,6 +2446,32 @@ def test_mpp_ancilla_tag_applies_per_instruction_inside_one_block() -> None:
     assert ir.feedforward.parity_check_tags == [CAT_FLAG_TAG] * 2
 
 
+@pytest.mark.parametrize("tag", ["ancilla=flag", "ancilla=q7", "ancilla=cat,round=2", "ancilla=", "ancilla=Cat"])
+@pytest.mark.parametrize("mpp_ancilla", ["single", "cat"])
+def test_mpp_tag_naming_no_ancilla_kind_warns_and_keeps_the_import_option(
+    tag: str, mpp_ancilla: Literal["single", "cat"]
+) -> None:
+    with pytest.warns(UserWarning, match="names no ancilla kind"):
+        ir = stim_text_to_ir(f"MPP[{tag}] Z0*Z1*Z2", mpp_ancilla=mpp_ancilla)
+
+    assert set(ir.mpp_cat_rings) == ({0} if mpp_ancilla == "cat" else set())
+
+
+def test_pair_measurement_tag_naming_no_ancilla_kind_is_imported() -> None:
+    with pytest.warns(UserWarning, match="names no ancilla kind"):
+        ir = stim_text_to_ir("MXX[ancilla=q7] 0 1")
+
+    assert set(ir.record_to_node) == {0}
+
+
+def test_mpp_tag_without_the_ancilla_prefix_is_ignored_silently() -> None:
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        ir = stim_text_to_ir("MPP[round=2] Z0*Z1*Z2\nMPP[my_ancilla=cat] Z3*Z4*Z5", mpp_ancilla="cat")
+
+    assert set(ir.mpp_cat_rings) == {0, 1}
+
+
 def test_mpp_ancilla_tag_on_every_instruction_matches_the_import_option() -> None:
     products = "Z2*Z0*Z1*Z3 X0*X1*X2*X3"
     tagged = stim_text_to_ir(f"MPP[ancilla=cat] {products}")
@@ -2456,11 +2486,6 @@ def test_mpp_ancilla_tag_on_every_instruction_matches_the_import_option() -> Non
     assert tagged.feedforward.xflow == option.feedforward.xflow
     assert tagged.feedforward.parity_check_group == option.feedforward.parity_check_group
     assert tagged.feedforward.parity_check_tags == option.feedforward.parity_check_tags == [CAT_FLAG_TAG] * 2
-
-
-def test_stim_import_rejects_unknown_mpp_ancilla_tag() -> None:
-    with pytest.raises(ValueError, match="Unknown MPP ancilla kind"):
-        stim_text_to_ir("MPP[ancilla=flag] Z0*Z1*Z2")
 
 
 def _leg_qubits(ir: importer.StimImportIR, record: int) -> list[int]:
@@ -2803,6 +2828,36 @@ def test_cat_ring_edges_and_legs_are_sequenced_per_cat_node(legs_first: bool) ->
     assert not np.asarray(compiled.compile_detector_sampler(seed=5).sample(64)).any()
 
 
+def test_cat_ring_feedforward_orders_only_the_measurements_it_corrects() -> None:
+    ir = stim_text_to_ir("MPP Z0*Z1*Z2*Z3", mpp_ancilla="cat")
+    ring = ir.mpp_cat_rings[0]
+    legs = [data for _, data in ir.mpp_legs[0]]
+    record_node = ir.record_to_node[0]
+    dag = ir.make_scheduler().dag
+
+    # The wire flow a_i -> c_i -> a_{i+1} without its X corrections on X-measured nodes: a cat outcome
+    # flips the next cat node, a connector outcome the next connector and the data node of the next leg.
+    # No cat node is ordered against a connector or a data node.
+    for position, cat_node in enumerate(ring.cat_nodes[:-1]):
+        assert dag[cat_node] == {ring.cat_nodes[position + 1]}
+        assert dag[ring.connectors[position]] == {ring.connectors[position + 1], legs[position + 1]}
+    assert ring.cat_nodes[-1] == record_node
+    assert not dag[record_node]
+    assert not dag[ring.flag_node]
+
+
+def test_cat_ring_feedforward_has_no_correction_without_effect() -> None:
+    ir = stim_text_to_ir("MPP X0*Z1*Y2*Z3 Z0*X1*Y2", mpp_ancilla="cat")
+    feedforward, bases = ir.feedforward, ir.graph.meas_bases
+    assert feedforward.zflow is not None
+    ring_nodes = {node for ring in ir.mpp_cat_rings.values() for node in (*ring.cat_nodes, *ring.connectors)}
+
+    # X on an X-measured node changes no outcome, so it must not order two measurements.
+    for source in ring_nodes:
+        assert all(determine_pauli_axis(bases[target]) is not Axis.X for target in feedforward.xflow.get(source, ()))
+        assert all(determine_pauli_axis(bases[target]) is not Axis.Z for target in feedforward.zflow.get(source, ()))
+
+
 def test_cat_ring_measurements_are_ordered_until_the_feedforward_is_backpropagated() -> None:
     text = "RX 0 1 2 3\nTICK\nMPP Z0*Z1*Z2*Z3\nTICK\nMX 0 1 2 3\nDETECTOR rec[-4] rec[-3] rec[-2] rec[-1]"
     ir = stim_text_to_ir(text, mpp_ancilla="cat")
@@ -2810,11 +2865,17 @@ def test_cat_ring_measurements_are_ordered_until_the_feedforward_is_backpropagat
     scheduler = ir.make_scheduler()
     assert scheduler.solve_schedule()
 
-    # The flow measures the ring as a_1, c_1, a_2, ..., a_w: at least 2w - 1 time slices.
-    along_ring = [node for pair in zip(ring.cat_nodes, ring.connectors, strict=True) for node in pair][:-1]
-    times = [time for node in along_ring if (time := scheduler.measure_time[node]) is not None]
-    assert len(times) == 7
-    assert times == sorted(set(times))
+    def measured(node: int) -> int:
+        time = scheduler.measure_time[node]
+        assert time is not None
+        return time
+
+    # The cat nodes are measured in ring order and so are the connectors: w time slices each, where the
+    # wire flow with its X corrections on X-measured nodes interleaved both chains into 2w - 1 slices.
+    for ring_nodes in (ring.cat_nodes, ring.connectors):
+        times = [measured(node) for node in ring_nodes]
+        assert times == sorted(set(times))
+    assert measured(ring.cat_nodes[-1]) - measured(ring.cat_nodes[0]) == 3
 
     backpropagated = replace(ir, feedforward=ir.feedforward.backpropagate(ir.graph))
     scheduler = backpropagated.make_scheduler()

@@ -18,6 +18,8 @@ if TYPE_CHECKING:
 _MAX_EXHAUSTIVE_WEIGHT = 4
 _MAX_OBSERVABLES = 64
 _HASH_SEED = 2603
+# Message of the ValueError that Stim's truncated search raises when it finds no logical error.
+_NO_LOGICAL_ERROR_FOUND = "Failed to find any logical errors"
 
 
 def drop_detectors(circuit: stim.Circuit, tag: str) -> stim.Circuit:
@@ -35,7 +37,9 @@ def drop_detectors(circuit: stim.Circuit, tag: str) -> stim.Circuit:
     return kept
 
 
-def fault_distance_bounds(circuit: stim.Circuit, *, exhaustive_weight: int = _MAX_EXHAUSTIVE_WEIGHT) -> tuple[int, int]:
+def fault_distance_bounds(
+    circuit: stim.Circuit, *, exhaustive_weight: int = _MAX_EXHAUSTIVE_WEIGHT
+) -> tuple[int, int | None]:
     r"""Bound the fewest error mechanisms that flip an observable without a detection event.
 
     Error mechanisms are those of the circuit's detector error model, without
@@ -44,12 +48,15 @@ def fault_distance_bounds(circuit: stim.Circuit, *, exhaustive_weight: int = _MA
     sets, so a logical error of that weight is found with certainty. When none
     exists, the lower bound is ``exhaustive_weight + 1`` and the upper bound
     comes from ``stim.Circuit.search_for_undetectable_logical_errors``, which
-    returns an actual logical error but not necessarily a smallest one.
+    returns an actual logical error but not necessarily a smallest one. That
+    search is truncated and can find none, for instance when the circuit has
+    no logical error at all; the upper bound is then `None`.
 
     Returns
     -------
-    `tuple`\[`int`, `int`\]
-        Lower and upper bound; they agree when the distance is determined.
+    `tuple`\[`int`, `int` | `None`\]
+        Lower and upper bound; they agree when the distance is determined,
+        and the upper bound is `None` when the search finds no logical error.
 
     Raises
     ------
@@ -70,11 +77,16 @@ def fault_distance_bounds(circuit: stim.Circuit, *, exhaustive_weight: int = _MA
             levels.append(_pairs(levels[1]))
         if _has_logical_error(mechanisms, levels[(weight + 1) // 2], levels[weight // 2]):
             return weight, weight
-    found = circuit.search_for_undetectable_logical_errors(
-        dont_explore_detection_event_sets_with_size_above=6,
-        dont_explore_edges_with_degree_above=6,
-        dont_explore_edges_increasing_symptom_degree=True,
-    )
+    try:
+        found = circuit.search_for_undetectable_logical_errors(
+            dont_explore_detection_event_sets_with_size_above=6,
+            dont_explore_edges_with_degree_above=6,
+            dont_explore_edges_increasing_symptom_degree=True,
+        )
+    except ValueError as error:
+        if _NO_LOGICAL_ERROR_FOUND not in str(error):
+            raise
+        return exhaustive_weight + 1, None
     return exhaustive_weight + 1, len(found)
 
 

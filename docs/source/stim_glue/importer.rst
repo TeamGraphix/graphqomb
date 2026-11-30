@@ -290,7 +290,9 @@ and overrides ``mpp_ancilla``:
    MPP X0*X1*X2*X3
 
 The first instruction uses a ring, the second a single ancilla, and the third
-follows ``mpp_ancilla``. Any other tag is ignored. A product is measured
+follows ``mpp_ancilla``. Only these two whole tags select an ancilla. Any
+other tag is ignored, and one that starts with ``ancilla=`` also raises a
+warning. A product is measured
 through a full ring or through one ancilla; a ring with fewer cat nodes than
 legs is not supported.
 
@@ -427,10 +429,16 @@ raises an error. Pass ``prepare_earlier=True`` to prepare that node earlier
 instead, which can raise the number of live nodes above a limit the schedule
 was solved with.
 
-Chains do not change the order of measurements. The feedforward of the
-import orders the measurements along a ring as :math:`a_1, c_1, a_2, \dots,
-a_w`, so they take at least :math:`2w - 1` time slices and the cat nodes need
-not be live at the same time. For a circuit of Pauli measurements,
+Chains do not change the order of measurements. The feedforward of a ring
+is the wire flow :math:`a_i \to c_i \to a_{i+1}`. The import removes its X
+corrections on X-measured ring nodes with ``pauli_simplification``: they
+change no outcome, and counted as dependencies they would order the
+measurements of some products in a cycle, for example those of ``X0*Z1*Z2``
+and ``X1*Z0*Z3``. What remains orders the cat nodes as :math:`a_1, \dots,
+a_w`, and each connector :math:`c_i` before :math:`c_{i+1}` and before the
+data node of leg :math:`i+1`. The measurements of a ring therefore take at
+least :math:`w` time slices, and the cat nodes need not be live at the same
+time. For a circuit of Pauli measurements,
 ``ir.feedforward.backpropagate(ir.graph)`` removes these dependencies; see
 `Import before scheduling`_. The solved schedule then entangles every edge in
 one time slice, in no particular order, until chains are given.

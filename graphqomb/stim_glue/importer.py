@@ -13,7 +13,7 @@ This module provides:
 from __future__ import annotations
 
 import warnings
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -22,7 +22,7 @@ import stim
 
 from graphqomb.circuit import Circuit, CircuitScheduleStrategy, _circuit2graph_context, _validate_schedule_strategy
 from graphqomb.common import Axis, AxisMeasBasis, Initialization, Sign
-from graphqomb.feedforward import Feedforward
+from graphqomb.feedforward import Feedforward, pauli_simplification
 from graphqomb.gates import CZ, J
 from graphqomb.graphstate import GraphState, compose_into, odd_neighbors
 from graphqomb.qeccode import StabilizerGraphStateBuildResult, YFoliation, build_graph_state
@@ -471,8 +471,9 @@ def stim_circuit_to_ir(
         closing connector as a parity check tagged `CAT_FLAG_TAG`, so that a
         single ancilla fault reaches at most one data wire or is flagged.
         The instruction tags ``MPP[ancilla=cat]`` and ``MPP[ancilla=single]``
-        override it for the products of one instruction. By default
-        ``"single"``.
+        override it for the products of one instruction. Any other tag is
+        ignored; one that starts with ``ancilla=`` also raises a warning.
+        By default ``"single"``.
     merge_safe_ticks : `bool`, optional
         Merge TICK blocks when their removal preserves import semantics.
 
@@ -777,6 +778,7 @@ def _import_circuit_ir(  # ruff:ignore[too-many-locals, too-many-arguments]
         parity_check_groups.append({ring.flag_node})
         parity_check_tags.append(CAT_FLAG_TAG)
     xflow, zflow = _flows_with_feedback(fragment, zero_record_indices=idealized.zero_record_indices)
+    _simplify_cat_ring_flow(fragment, xflow, zflow)
     preparation_gates, cflow = (
         inject_t_measurements(fragment.graph, xflow, zflow) if t_mode == "injection" else ({}, {})
     )
@@ -2029,38 +2031,34 @@ def _mpp_fragment(
         stim_to_qubit=stim_to_qubit,
         context=context,
     )
-    return _Fragment(
-        graph=fragment.graph,
-        xflow=fragment.xflow,
-        record_nodes=fragment.record_nodes,
-        mpp_extractions=(extraction,),
-        cat_rings=fragment.cat_rings,
-        mpp_legs=fragment.mpp_legs,
-    )
+    return replace(fragment, mpp_extractions=(extraction,))
 
 
 def _mpp_ancilla_kind(tag: str, default: Literal["single", "cat"]) -> Literal["single", "cat"]:
     r"""Return the ancilla kind a Pauli-product instruction asks for with its tag.
 
+    Only the whole tags ``ancilla=cat`` and ``ancilla=single`` name a kind.
+    Stim tags are free text that other tools also write, so any other tag
+    keeps default. One that starts with ``ancilla=`` is probably meant for
+    this importer and also raises a warning.
+
     Returns
     -------
     `typing.Literal`\["single", "cat"\]
-        The kind named by an ``ancilla=`` tag, or default for any other tag.
-
-    Raises
-    ------
-    ValueError
-        If the tag names an unknown ancilla kind.
+        The kind named by the tag, or default.
     """
-    if not tag.startswith(_MPP_ANCILLA_TAG_PREFIX):
-        return default
-    kind = tag.removeprefix(_MPP_ANCILLA_TAG_PREFIX)
-    if kind == "single":
+    if tag == _MPP_ANCILLA_TAG_PREFIX + "single":
         return "single"
-    if kind == "cat":
+    if tag == _MPP_ANCILLA_TAG_PREFIX + "cat":
         return "cat"
-    msg = f"Unknown MPP ancilla kind: {kind!r}."
-    raise ValueError(msg)
+    if tag.startswith(_MPP_ANCILLA_TAG_PREFIX):
+        msg = (
+            f"The tag {tag!r} of a Pauli-product measurement names no ancilla kind; only 'ancilla=cat' and "
+            f"'ancilla=single' do. Its products use mpp_ancilla={default!r}."
+        )
+        # Reported at the public import function, as the coordinate warning is.
+        warnings.warn(msg, stacklevel=5)
+    return default
 
 
 def _validate_commuting_mpp_supports(supports: Sequence[PauliSupport]) -> None:
@@ -2121,12 +2119,16 @@ def _mpp_graph_fragment(  # ruff:ignore[too-many-arguments]
     cat_rings: dict[int, MppCatRing] = {}
     mpp_legs: dict[int, tuple[tuple[int, int], ...]] = {}
     legs_by_row = _legs_in_target_order(result, extraction)
+    # `GraphState.coordinates` copies every coordinate. A ring reads only those of its own
+    # ancilla and data nodes, which no other ring moves, so one copy serves the whole block.
+    coordinates = result.graph.coordinates if cat_rows else {}
     for row in sorted(result.ancilla_nodes):
         ancilla = result.ancilla_nodes[row]
         legs = legs_by_row[row]
         leg_ancillas: Sequence[int] = [ancilla] * len(legs)
         if row in cat_rows and len(legs) >= _MIN_CAT_LEGS:
-            ring = _split_ancilla_into_cat(result.graph, ancilla, legs, xflow)
+            ring = _split_ancilla_into_cat(result.graph, ancilla, legs, coordinates)
+            xflow.update(_cat_wire_flow(ring))
             cat_rings[record_indices[row]] = ring
             leg_ancillas = ring.cat_nodes
         mpp_legs[record_indices[row]] = tuple(zip(leg_ancillas, legs, strict=True))
@@ -2171,34 +2173,32 @@ def _split_ancilla_into_cat(
     graph: GraphState,
     ancilla: int,
     legs: Sequence[int],
-    xflow: dict[int, set[int]],
+    coordinates: Mapping[int, tuple[float, ...]],
 ) -> MppCatRing:
     r"""Replace a product ancilla by a ring of cat nodes, one per data leg.
 
     legs lists the data nodes joined to the ancilla in the order of the
-    product's targets. The ancilla becomes a teleportation wire
-    :math:`a_1 - c_1 - a_2 - \cdots - a_w` of X-measured nodes. Cat node
-    :math:`a_i` keeps leg i, connector :math:`c_i` joins :math:`a_i` to
-    :math:`a_{i+1}`, and the original ancilla is the last cat node
+    product's targets. The ancilla becomes a ring
+    :math:`a_1 - c_1 - a_2 - \cdots - a_w - c_w - a_1` of X-measured nodes.
+    Cat node :math:`a_i` keeps leg i, connector :math:`c_i` joins :math:`a_i`
+    to :math:`a_{i+1}`, and the original ancilla is the last cat node
     :math:`a_w`, so its basis, its edges to other ancillas, and its record
-    node are unchanged. The wire flow :math:`a_i \to c_i \to a_{i+1}` makes
-    the corrected record of :math:`a_w` the parity of all cat outcomes. A
-    closing connector :math:`c_w` between :math:`a_w` and :math:`a_1` has a
-    deterministic corrected record, which flags a single fault on the wire.
-    A fault on a cat node then reaches at most one data leg.
+    node are unchanged. A fault on a cat node reaches at most one data leg.
+    `_cat_wire_flow` gives the correction flow of the ring.
 
-    Every cat node, the original ancilla included, is placed halfway between
-    the coordinate of the ancilla and its data node. Connector :math:`c_i` is
-    placed a third of the way from :math:`a_i` to the next cat node, so two
-    connectors that cross the ring do not share a coordinate. Nodes without
-    the coordinates this needs get none, and the ancilla then keeps its own.
+    coordinates holds the coordinates of the ancilla and of its data nodes
+    before the split. Every cat node, the original ancilla included, is
+    placed halfway between the coordinate of the ancilla and its data node.
+    Connector :math:`c_i` is placed a third of the way from :math:`a_i` to
+    the next cat node, so two connectors that cross the ring do not share a
+    coordinate. Nodes without the coordinates this needs get none, and the
+    ancilla then keeps its own.
 
     Returns
     -------
     `MppCatRing`
         The cat node of each leg and the connectors, the last of which closes the ring.
     """
-    coordinates = graph.coordinates
     x_basis = AxisMeasBasis(Axis.X, Sign.PLUS)
 
     def between(
@@ -2228,10 +2228,57 @@ def _split_ancilla_into_cat(
         graph.add_edge(connector, left)
         graph.add_edge(connector, right)
         connectors.append(connector)
-    for position, cat_node in enumerate(cat_nodes[:-1]):
-        xflow[cat_node] = {connectors[position]}
-        xflow[connectors[position]] = {cat_nodes[position + 1]}
     return MppCatRing(cat_nodes=tuple(cat_nodes), connectors=tuple(connectors))
+
+
+def _cat_wire_flow(ring: MppCatRing) -> dict[int, set[int]]:
+    r"""Return the wire flow :math:`a_i \to c_i \to a_{i+1}` of a cat ring.
+
+    The flow makes the corrected record of the last cat node :math:`a_w` the
+    parity of all cat outcomes, and that of the closing connector :math:`c_w`
+    the parity of all connector outcomes. The latter is deterministic and
+    flags a single fault on the ring. `_simplify_cat_ring_flow` removes the
+    corrections of this flow that change no outcome.
+
+    Returns
+    -------
+    `dict`\[`int`, `set`\[`int`\]\]
+        Correction set of each cat node and connector before :math:`a_w`.
+    """
+    flow: dict[int, set[int]] = {}
+    for position, cat_node in enumerate(ring.cat_nodes[:-1]):
+        flow[cat_node] = {ring.connectors[position]}
+        flow[ring.connectors[position]] = {ring.cat_nodes[position + 1]}
+    return flow
+
+
+def _simplify_cat_ring_flow(fragment: _Fragment, xflow: dict[int, set[int]], zflow: dict[int, set[int]]) -> None:
+    r"""Remove the corrections of the cat-ring wire flows that change no outcome.
+
+    The wire flow corrects X on X-measured ring nodes. Such a correction does
+    nothing, but counted as a dependency it orders a cat node before the data
+    node of the next leg. For an X-leg cat node followed by a Z leg this
+    closes a cycle with the data wires, as for the products ``X0*Z1*Z2`` and
+    ``X1*Z0*Z3``. `pauli_simplification` removes these corrections. The ring
+    then orders its measurements only where an outcome flips a later one:
+    :math:`a_i` before :math:`a_{i+1}`, and :math:`c_i` before
+    :math:`c_{i+1}` and the data node of leg :math:`i+1`.
+
+    Only the wire-flow entries are simplified, in place. The feedforward of
+    the data wires and of the measurement records is left as it is.
+    """
+    sources = {node for ring in fragment.cat_rings.values() for node in (*ring.cat_nodes[:-1], *ring.connectors[:-1])}
+    if not sources:
+        return
+    simplified = pauli_simplification(
+        fragment.graph, {node: xflow[node] for node in sources}, {node: zflow[node] for node in sources}
+    )
+    for flow, kept in zip((xflow, zflow), simplified, strict=True):
+        for node, targets in kept.items():
+            if targets:
+                flow[node] = targets
+            else:
+                del flow[node]
 
 
 def _add_relocated_io_nodes(

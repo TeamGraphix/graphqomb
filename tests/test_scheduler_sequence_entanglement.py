@@ -162,6 +162,21 @@ def test_sequence_entanglement_rejects_an_edge_that_is_not_in_the_graph() -> Non
         scheduler.sequence_entanglement([[(center, leaves[0]), (leaves[0], leaves[1])]])
 
 
+def test_sequence_entanglement_rejects_one_chain_passed_in_place_of_the_chains() -> None:
+    scheduler, center, leaves = _star(2)
+    nodes = [center, *leaves]
+    scheduler.manual_schedule(dict.fromkeys(nodes, 0), dict.fromkeys(nodes, 1))
+    chain = [(center, leaves[0]), (center, leaves[1])]
+    before = (scheduler.prepare_time, scheduler.measure_time, scheduler.entangle_time)
+
+    with pytest.raises(ValueError, match=r"pass \[chain\]"):
+        scheduler.sequence_entanglement(chain)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+    assert (scheduler.prepare_time, scheduler.measure_time, scheduler.entangle_time) == before
+
+    scheduler.sequence_entanglement([chain])
+    assert _times(scheduler, chain) == [0, 1]
+
+
 def test_sequence_entanglement_requires_a_valid_schedule() -> None:
     scheduler, center, leaves = _star(2)
 

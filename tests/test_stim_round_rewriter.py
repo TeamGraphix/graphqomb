@@ -418,6 +418,28 @@ def test_interacting_readout_group_remaps_annotations_and_imports() -> None:
     assert not np.asarray(exported.compile_detector_sampler(seed=3).sample(32)).any()
 
 
+def test_interacting_window_keeps_the_tags_of_its_readouts() -> None:
+    readouts = "M[ancilla=cat] 3\nMX[ancilla=single] 2\nM[final] 0"
+    source = stim.Circuit(_SUPERDENSE_PAIR.replace("M 3\nMX 2", readouts))
+    result = rewrite_syndrome_rounds(source, interacting_probes=True)
+
+    assert result.rewritten_rounds == 1
+    # Each product carries the tag of the readout it replaces, as in a window without probe interactions.
+    assert [str(inst) for inst in result.circuit if inst.name in {"MPP", "M"}] == [
+        "MPP[ancilla=cat] Z0*Z1",
+        "MPP[ancilla=single] X0*X1",
+        "M[final] 0",
+    ]
+    default_rule = rewrite_syndrome_rounds(stim.Circuit("RX 4 5\nCX 4 0 5 1\nMX[ancilla=cat] 4 5 2"))
+    interacting = rewrite_syndrome_rounds(
+        stim.Circuit("RX 4 5\nCZ 4 5\nCX 4 0 5 1\nCZ 4 5\nMX[ancilla=cat] 4 5 2"), interacting_probes=True
+    )
+    assert interacting.rewritten_rounds == 1
+    assert [str(inst) for inst in interacting.circuit if inst.name != "TICK"] == [
+        str(inst) for inst in default_rule.circuit if inst.name != "TICK"
+    ]
+
+
 @pytest.mark.parametrize(
     ("text", "reason"),
     [

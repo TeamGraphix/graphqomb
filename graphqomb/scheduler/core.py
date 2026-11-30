@@ -486,8 +486,9 @@ class Scheduler:
         ------
         ValueError
             If the schedule is not valid, an edge has no entanglement time, a
-            chain names an edge that is not in the graph, the chains order
-            edges in a cycle, or a node would have to be prepared earlier and
+            chain names an edge that is not in the graph, chains is a single
+            chain instead of a collection of chains, the chains order edges
+            in a cycle, or a node would have to be prepared earlier and
             prepare_earlier is False. The schedule is unchanged in that case.
         """
         self.validate_schedule()
@@ -543,14 +544,23 @@ class Scheduler:
         Raises
         ------
         ValueError
-            If a chain names an edge that is not in the graph.
+            If a chain names an edge that is not in the graph, or holds a node where an edge is expected.
         """
         canonical = {frozenset(edge): edge for edge in self.entangle_time}
         before: dict[tuple[int, int], set[tuple[int, int]]] = {}
         for chain in chains:
             edges: list[tuple[int, int]] = []
             for edge in chain:
-                known = canonical.get(frozenset(edge))
+                try:
+                    nodes = frozenset(edge)
+                except TypeError:
+                    # A single chain passed as chains: its edges are read as chains and their nodes as edges.
+                    msg = (
+                        f"{edge!r} is not an edge. chains holds chains, and each chain holds (node, node) edges; "
+                        "to order a single chain, pass [chain]."
+                    )
+                    raise ValueError(msg) from None
+                known = canonical.get(nodes)
                 if known is None:
                     msg = f"{tuple(edge)} is not an edge of the graph."
                     raise ValueError(msg)

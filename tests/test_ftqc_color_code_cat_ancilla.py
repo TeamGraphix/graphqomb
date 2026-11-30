@@ -126,6 +126,14 @@ def test_fault_distance_bounds_report_an_uncertified_gap() -> None:
         fault_distance_bounds(circuit, exhaustive_weight=5)
 
 
+def test_fault_distance_bounds_leave_the_upper_bound_open_without_a_logical_error() -> None:
+    # The only error mechanism flips a detector and no observable, so no logical error exists.
+    circuit = stim.Circuit("R 0 1\nX_ERROR(0.1) 0\nM 0 1\nDETECTOR rec[-2]\nOBSERVABLE_INCLUDE(0) rec[-1]")
+
+    assert fault_distance_bounds(circuit) == (5, None)
+    assert fault_distance_bounds(circuit, exhaustive_weight=1) == (2, None)
+
+
 def test_fault_distance_bounds_find_a_single_undetected_fault() -> None:
     circuit = stim.Circuit("R 0\nX_ERROR(0.1) 0\nM 0\nOBSERVABLE_INCLUDE(0) rec[-1]")
 
@@ -257,15 +265,61 @@ def test_cat_node_chains_order_the_three_edges_of_every_cat_node() -> None:
 def test_cat_ancillas_keep_the_distance_three_with_the_edges_of_each_cat_node_chained(legs_first: bool) -> None:
     ir = stim_circuit_to_ir(memory_circuit(triangular_color_code(3), 2), mpp_ancilla="cat")
     chains = cat_node_chains(ir, legs_first=legs_first)
-    if legs_first:
-        # The default schedule prepares some data nodes after a connector of their ring is measured.
-        with pytest.raises(ValueError, match="prepare_earlier=True"):
-            _sequenced(ir, chains)
+    # The default schedule prepares some nodes after the time slice in which a chain entangles them.
+    with pytest.raises(ValueError, match="prepare_earlier=True"):
+        _sequenced(ir, chains)
 
-    circuit = _sequenced(ir, chains, prepare_earlier=legs_first)
+    circuit = _sequenced(ir, chains, prepare_earlier=True)
 
     assert fault_distance_bounds(circuit) == (3, 3)
     assert fault_distance_bounds(drop_detectors(circuit, CAT_FLAG_TAG)) == (2, 2)
+
+
+def _with_hadamard_on(source: stim.Circuit, qubits: set[int]) -> stim.Circuit:
+    """Conjugate a memory experiment by H on some qubits, swapping X and Z there."""
+    swapped = {"R": "RX", "RX": "R", "M": "MX", "MX": "M"}
+    conjugated = stim.Circuit()
+    for instruction in source:
+        assert isinstance(instruction, stim.CircuitInstruction)
+        if instruction.name == "MPP":
+            targets = [
+                stim.target_pauli(target.value, "Z" if target.is_x_target else "X")
+                if (target.is_x_target or target.is_z_target) and target.value in qubits
+                else target
+                for target in instruction.targets_copy()
+            ]
+            conjugated.append("MPP", targets)
+        elif instruction.name in swapped:
+            # One instruction per qubit keeps the order of the measurement records.
+            for target in instruction.targets_copy():
+                conjugated.append(swapped[instruction.name] if target.value in qubits else instruction.name, [target])
+        else:
+            conjugated.append(instruction)
+    return conjugated
+
+
+def test_cat_ancillas_keep_the_distance_three_when_every_product_mixes_x_and_z() -> None:
+    code = triangular_color_code(3)
+    # A qubit at (x, y) = (2i + j, 2j) has the color (i - j) mod 3. The two qubit colors alternate
+    # around every plaquette, so H on one of them turns each product into alternating X and Z factors.
+    one_color = {qubit for qubit, (x, y) in enumerate(code.coordinates) if ((x - y // 2) // 2 - y // 2) % 3 == 0}
+    source = _with_hadamard_on(memory_circuit(code, 3), one_color)
+    products = [
+        product
+        for instruction in source
+        if isinstance(instruction, stim.CircuitInstruction) and instruction.name == "MPP"
+        for product in instruction.target_groups()
+    ]
+    assert products
+    assert all({target.is_x_target for target in product} == {False, True} for product in products)
+    assert source.detector_error_model().num_errors == 0
+
+    single = noisy_circuit(stim_circuit_to_pattern(source).pattern)
+    cat = noisy_circuit(stim_circuit_to_pattern(source, mpp_ancilla="cat").pattern)
+
+    assert fault_distance_bounds(single) == (2, 2)
+    assert fault_distance_bounds(cat) == (3, 3)
+    assert fault_distance_bounds(drop_detectors(cat, CAT_FLAG_TAG)) == (2, 2)
 
 
 def _rotated_surface_code_memory(distance: int, rounds: int, *, hooks_cross_logicals: bool) -> stim.Circuit:
