@@ -9,7 +9,8 @@ import numpy as np
 import pytest
 import stim
 
-from graphqomb.stim_glue import rewrite_syndrome_rounds, stim_circuit_to_pattern, stim_compile
+from graphqomb.stim_glue import rewrite_syndrome_rounds, stim_circuit_to_ir, stim_circuit_to_pattern, stim_compile
+from graphqomb.stim_glue._t_gates import parse_t_circuit
 
 if TYPE_CHECKING:
     from numpy.typing import NDArray
@@ -279,3 +280,190 @@ def test_data_gate_moves_probe_support_before_phase_check_rejects_residual_phase
     assert result.rewritten_rounds == 0
     assert result.retained_reasons == ("residual phase between probes",)
     assert result.circuit == source
+
+
+@pytest.mark.parametrize(
+    ("interactions", "readout", "expected"),
+    [
+        ("CX 2 4\nCX 0 4\nCX 3 4\nCX 1 4", "M 4", "MPP Z2*Z0*Z3*Z1"),
+        ("CX 2 4 0 4 3 4 1 4", "M 4", "MPP Z2*Z0*Z3*Z1"),
+        ("CX 1 4\nCX 0 4", "M !4", "MPP !Z1*Z0"),  # the sign stays on the first target
+        ("CX 3 4\nCX 2 4\nCX 3 4\nCX 0 4", "M 4", "MPP Z2*Z0"),  # the repeated factor cancels
+    ],
+)
+def test_mpp_targets_follow_the_order_of_the_probe_interactions(interactions: str, readout: str, expected: str) -> None:
+    source = stim.Circuit(f"R 4\n{interactions}\n{readout}")
+    result = rewrite_syndrome_rounds(source)
+
+    assert result.rewritten_rounds == 1
+    assert [str(inst) for inst in result.circuit if inst.name == "MPP"] == [expected]
+
+
+def test_mpp_targets_list_support_moved_by_a_data_gate_last() -> None:
+    # The probe meets qubit 1 only; the data CZ then extends its product to qubit 0.
+    result = rewrite_syndrome_rounds(stim.Circuit("RX 2\nCX 2 1\nCZ 1 0\nMX 2"))
+
+    assert [str(inst) for inst in result.circuit if inst.name == "MPP"] == ["MPP X1*Z0"]
+
+
+def test_interacting_probe_products_follow_the_order_of_first_contact() -> None:
+    # Qubit 1 meets a probe before qubit 0 does.
+    source = stim.Circuit("RX 2\nR 3\nCX 2 3\nCX 1 3\nCX 0 2\nCX 2 0 3 1\nCX 2 3\nM 3\nMX 2")
+    result = rewrite_syndrome_rounds(source, interacting_probes=True)
+
+    assert result.rewritten_rounds == 1
+    assert [str(inst) for inst in result.circuit if inst.name == "MPP"] == ["MPP Z1*Z0 X1*X0"]
+    _assert_interacting_instrument(str(source), [0, 1])
+
+
+def test_imported_legs_follow_the_interaction_order_of_the_rewritten_probe() -> None:
+    coordinates = "".join(f"QUBIT_COORDS({qubit}, 0) {qubit}\n" for qubit in range(4))
+    extraction = "R 4\nTICK\nCX 2 4\nTICK\nCX 0 4\nTICK\nCX 3 4\nTICK\nCX 1 4\nTICK\nM 4\n"
+    source = stim.Circuit(f"{coordinates}R 0 1 2 3\nTICK\n{extraction}DETECTOR rec[-1]\nTICK\nM 0 1 2 3")
+    result = rewrite_syndrome_rounds(source)
+    assert result.rewritten_rounds == 1
+
+    ir = stim_circuit_to_ir(result.circuit)
+
+    assert [round(ir.graph.coordinates[data][0]) for _, data in ir.mpp_legs[0]] == [2, 0, 3, 1]
+
+
+def _assert_interacting_instrument(text: str, data: list[int]) -> None:
+    source = stim.Circuit(text)
+    result = rewrite_syndrome_rounds(source, interacting_probes=True)
+    assert result.rewritten_rounds == 1
+    expected = _instruments(source, source.num_qubits, data)
+    actual = _instruments(result.circuit, source.num_qubits, data)
+    actual = {tuple(record[i] for i in result.record_map): choi for record, choi in actual.items()}
+    assert expected.keys() == actual.keys()
+    for record in expected:
+        np.testing.assert_allclose(actual[record], expected[record], atol=2e-6, rtol=2e-6, err_msg=str(record))
+
+
+# A Bell pair of probes measures an X and a Z product of the same data qubits.
+_SUPERDENSE_PAIR = "RX 2\nR 3\nCX 2 3\nCX 0 2 1 3\nCX 2 0 3 1\nCX 2 3\nM 3\nMX 2"
+_SUPERDENSE_PLAQUETTE = "RX 4\nR 5\nCX 4 5\nCX 0 4 2 5\nCX 1 4 3 5\nCX 4 0 5 2\nCX 4 1 5 3\nCX 4 5\nM 5\nMX 4"
+
+
+def test_interacting_probes_are_retained_by_default() -> None:
+    source = stim.Circuit(_SUPERDENSE_PAIR)
+    result = rewrite_syndrome_rounds(source)
+    assert result.circuit == source
+    assert result.rewritten_rounds == 0
+
+
+@pytest.mark.parametrize(
+    ("text", "data"),
+    [
+        (_SUPERDENSE_PAIR, [0, 1]),
+        (_SUPERDENSE_PLAQUETTE, [0, 1, 2, 3]),
+        ("RX 2\nR 3\nCX 2 3\nCX 2 0 3 1\nCX 0 2 1 3\nCX 2 3\nM 3\nMX 2", [0, 1]),  # X products collected first
+        ("H 0\nCX 0 2\n" + _SUPERDENSE_PAIR, [0, 1]),  # probe reused after an earlier lifetime
+        ("RX 2\nR 3\nH 0 1\nCX 2 3\nCX 0 2 1 3\nCX 2 0 3 1\nS 1\nCX 2 3\nM !3\nMX !2", [0, 1]),  # data Cliffords, signs
+        ("RX 2\nR 3\nCX 2 3\nCX 0 2 1 3\nCX 2 0 3 1\nCZ 0 1\nCX 2 3\nM 3\nMX 2\nM 0", [0, 1]),  # retained readout
+    ],
+)
+def test_interacting_probes_preserve_arbitrary_input_instrument(text: str, data: list[int]) -> None:
+    _assert_interacting_instrument(text, data)
+
+
+def test_superdense_pair_becomes_products_with_pauli_feedback() -> None:
+    result = rewrite_syndrome_rounds(stim.Circuit(_SUPERDENSE_PAIR), interacting_probes=True)
+    assert result.eliminated_probes == 2
+    assert result.retained_reasons == ()
+    assert [str(inst) for inst in result.circuit if inst.name == "MPP"] == ["MPP Z0*Z1 X0*X1"]
+    # One probe per data qubit: the collected Z parity kicks back an X on one of them.
+    assert [str(inst) for inst in result.circuit if inst.name == "CX"] == ["CX rec[-2] 1"]
+    # Two data qubits per probe: the same record still kicks back an X on one probe's pair.
+    plaquette = rewrite_syndrome_rounds(stim.Circuit(_SUPERDENSE_PLAQUETTE), interacting_probes=True)
+    # The targets follow the order in which the data qubits first meet a probe: 0 and 2, then 1 and 3.
+    assert [str(inst) for inst in plaquette.circuit if inst.name != "TICK"] == [
+        "MPP Z0*Z2*Z1*Z3 X0*X2*X1*X3",
+        "CX rec[-2] 2 rec[-2] 3",
+    ]
+
+
+def test_superdense_hexagon_flows_match_source() -> None:
+    source = stim.Circuit(
+        "RX 6\nR 7\nCX 6 7\nCX 0 6 3 7\nCX 1 6 4 7\nCX 2 6 5 7\nCX 6 0 7 3\nCX 6 1 7 4\nCX 6 2 7 5\nCX 6 7\nM 7\nMX 6"
+    )
+    result = rewrite_syndrome_rounds(source, interacting_probes=True)
+    assert result.rewritten_rounds == 1
+    assert result.record_map == (0, 1)
+    flows = [
+        stim.Flow("ZZZZZZ -> rec[0]"),
+        stim.Flow("XXXXXX -> rec[1]"),
+        stim.Flow("1 -> XXXXXX xor rec[1]"),
+        # The Z record is removed from the output by the X kickback on three qubits.
+        stim.Flow("1 -> ZZZZZZ"),
+        stim.Flow("Z____Z -> _ZZZZ_ xor rec[0]"),
+    ]
+    assert source.has_all_flows(flows)
+    assert result.circuit.has_all_flows(flows)
+
+
+def test_interacting_readout_group_remaps_annotations_and_imports() -> None:
+    second = _SUPERDENSE_PAIR.replace("M 3\nMX 2", "M 3\nDETECTOR[z] rec[-1]\nMX 2\nDETECTOR[x] rec[-1] rec[-3]")
+    source = stim.Circuit(_SUPERDENSE_PAIR + "\n" + second)
+    result = rewrite_syndrome_rounds(source, interacting_probes=True)
+    assert result.rewritten_rounds == 2
+    assert result.record_map == (0, 1, 2, 3)
+    # Both annotations follow the two products of their readout group.
+    assert "DETECTOR[z] rec[-2]" in str(result.circuit)
+    assert "DETECTOR[x] rec[-1] rec[-3]" in str(result.circuit)
+    assert not np.asarray(result.circuit.compile_detector_sampler(seed=3).sample(32)).any()
+    exported = stim.Circuit(stim_compile(stim_circuit_to_pattern(result.circuit).pattern))
+    assert exported.num_detectors == source.num_detectors
+    assert exported.detector_error_model().num_errors == 0
+    assert not np.asarray(exported.compile_detector_sampler(seed=3).sample(32)).any()
+
+
+def test_interacting_window_keeps_the_tags_of_its_readouts() -> None:
+    readouts = "M[ancilla=cat] 3\nMX[ancilla=single] 2\nM[final] 0"
+    source = stim.Circuit(_SUPERDENSE_PAIR.replace("M 3\nMX 2", readouts))
+    result = rewrite_syndrome_rounds(source, interacting_probes=True)
+
+    assert result.rewritten_rounds == 1
+    # Each product carries the tag of the readout it replaces, as in a window without probe interactions.
+    assert [str(inst) for inst in result.circuit if inst.name in {"MPP", "M"}] == [
+        "MPP[ancilla=cat] Z0*Z1",
+        "MPP[ancilla=single] X0*X1",
+        "M[final] 0",
+    ]
+    default_rule = rewrite_syndrome_rounds(stim.Circuit("RX 4 5\nCX 4 0 5 1\nMX[ancilla=cat] 4 5 2"))
+    interacting = rewrite_syndrome_rounds(
+        stim.Circuit("RX 4 5\nCZ 4 5\nCX 4 0 5 1\nCZ 4 5\nMX[ancilla=cat] 4 5 2"), interacting_probes=True
+    )
+    assert interacting.rewritten_rounds == 1
+    assert [str(inst) for inst in interacting.circuit if inst.name != "TICK"] == [
+        str(inst) for inst in default_rule.circuit if inst.name != "TICK"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("text", "reason"),
+    [
+        ("R 0 1\nCX 0 1\nM 0 1", "probe has trivial or non-Hermitian data product"),
+        # Without the decoding CX each probe reads a random bit of the Bell pair.
+        (
+            "RX 2\nR 3\nCX 2 3\nCX 0 2 1 3\nCX 2 0 3 1\nM 3\nMX 2",
+            "probe record is not a Pauli product of the window input",
+        ),
+        # Data reset in the same window: its products are not functions of the window input.
+        ("RX 0 1\n" + _SUPERDENSE_PAIR, "probe record is not a Pauli product of the window input"),
+    ],
+)
+def test_interacting_probes_outside_the_accepted_form_are_retained(text: str, reason: str) -> None:
+    source = stim.Circuit(text)
+    result = rewrite_syndrome_rounds(source, interacting_probes=True)
+    assert result.circuit == source
+    assert result.retained_reasons == (reason,)
+
+
+@pytest.mark.parametrize("interacting_probes", [False, True])
+@pytest.mark.parametrize("text", ["RX 1\nCX 1 0\nT 0\nMX 1", "R 1\nCX 0 1\nT_DAG 0\nM 1"])
+def test_t_transport_gate_is_a_barrier(text: str, interacting_probes: bool) -> None:
+    source = parse_t_circuit(text)
+    result = rewrite_syndrome_rounds(source, interacting_probes=interacting_probes)
+    assert result.circuit == source
+    assert result.rewritten_rounds == 0
