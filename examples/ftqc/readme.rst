@@ -30,7 +30,8 @@ color code with plaquette ``MPP`` products and imports it with single
 ancillas and with ``mpp_ancilla="cat"``. It computes the fault distance of
 the exported noisy Stim circuits for distances 3 and 5 in several CZ orders.
 Cat ancillas keep the code distance; single ancillas do not in the orders
-tried.
+tried. It also prints the time slices of each order and draws one layer of
+the imported graph for both ancilla kinds.
 
 ``cultivation_import.py`` imports the distance-3 T-gate cultivation circuit
 distributed with Clifft, downloaded from a pinned commit, using both T

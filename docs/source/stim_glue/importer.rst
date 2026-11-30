@@ -299,6 +299,13 @@ edges to other ancillas, and its entry in ``record_to_node`` are unchanged,
 and its corrected record is still the outcome of the product. The added cat
 nodes and the connectors are measured in X.
 
+When the circuit has qubit coordinates, every cat node, the original ancilla
+included, lies halfway between the coordinate of the single ancilla and its
+data node. Connector :math:`c_i` lies a third of the way from :math:`a_i` to
+the next cat node. The example
+``examples/ftqc/color_code_cat_ancilla.py`` draws one layer of an imported
+graph with these coordinates.
+
 ``ir.mpp_cat_rings`` maps the measurement record of each product measured
 through a ring to a :class:`~graphqomb.stim_glue.importer.MppCatRing`. Its
 ``cat_nodes`` are :math:`a_1, \dots, a_w` and its ``connectors`` are

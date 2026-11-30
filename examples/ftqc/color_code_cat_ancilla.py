@@ -48,6 +48,16 @@ import orders the measurements along the ring as :math:`a_1, c_1, a_2,
 \dots, a_w`, so the measurements of one ring take at least :math:`2w - 1`
 time slices. The time slices printed below show this cost.
 
+Imported graph
+--------------
+
+The figures below draw one layer of the imported graph for both ancilla
+kinds: the X products of the first round. Every node is drawn at its
+coordinate in ``ir.graph``, and the edges along the data wires to the
+neighboring layers are left out. ``ir.mpp_legs`` and ``ir.mpp_cat_rings``
+name the legs and the ring nodes by node index, which is what a schedule
+refers to.
+
 CZ order
 --------
 
@@ -117,6 +127,8 @@ distances or a decoder that uses the flags.
 # %%
 from typing import TYPE_CHECKING, Literal
 
+import matplotlib.pyplot as plt
+
 from graphqomb.stim_glue import CAT_FLAG_TAG, flag_detector_indices, stim_circuit_to_ir, stim_circuit_to_pattern
 
 if TYPE_CHECKING or __package__:
@@ -128,6 +140,7 @@ if TYPE_CHECKING or __package__:
         random_cz_order,
         triangular_color_code,
     )
+    from ._support.color_code_layout import plot_product_layer
     from ._support.fault_distance import drop_detectors, fault_distance_bounds
 else:
     from _support.color_code import (  # ruff:ignore[import-private-name]
@@ -138,6 +151,7 @@ else:
         random_cz_order,
         triangular_color_code,
     )
+    from _support.color_code_layout import plot_product_layer  # ruff:ignore[import-private-name]
     from _support.fault_distance import drop_detectors, fault_distance_bounds  # ruff:ignore[import-private-name]
 
 if TYPE_CHECKING:
@@ -149,6 +163,7 @@ if TYPE_CHECKING:
     from graphqomb.stim_glue import StimImportIR
 
 DISTANCES = (3, 5)
+KINDS: tuple[Literal["single", "cat"], ...] = ("single", "cat")
 ROUNDS = 3
 RANDOM_ORDERS = 1
 
@@ -167,13 +182,30 @@ for distance, code in codes.items():
 sources = {distance: memory_circuit(code, ROUNDS) for distance, code in codes.items()}
 print(str(sources[3]).split("TICK")[1].strip().splitlines()[0])
 for distance, source in sources.items():
-    for kind in ("single", "cat"):
+    for kind in KINDS:
         ir = stim_circuit_to_ir(source, mpp_ancilla=kind)
         tags = ir.feedforward.parity_check_tags
         print(
             f"d={distance} {kind:6s}: {len(ir.graph.nodes):4d} nodes, {len(ir.graph.edges):4d} CZ gates, "
             f"{len(tags) - tags.count(CAT_FLAG_TAG)} code checks, {tags.count(CAT_FLAG_TAG)} flag checks"
         )
+
+# %%
+# The layer of the imported graph that holds the X products of the first round, for both ancilla kinds.
+# The labels at distance 3 are graph node indices.
+for distance, node_labels in ((3, True), (5, False)):
+    fig, axes = plt.subplots(1, 2, figsize=(12, 6.4), layout="constrained")
+    fig.suptitle(f"Distance {distance}: one layer of the imported graph")
+    for ax, kind in zip(axes, KINDS, strict=True):
+        plot_product_layer(ax, stim_circuit_to_ir(sources[distance], mpp_ancilla=kind), 0, node_labels=node_labels)
+        ax.set_title(f'mpp_ancilla="{kind}"', fontsize=10)
+plt.show()
+
+# %%
+# The IR names these nodes: the legs of the first product in the order of its targets, and its ring.
+ir = stim_circuit_to_ir(sources[3], mpp_ancilla="cat")
+print("legs of record 0:", ir.mpp_legs[0])
+print("ring of record 0:", ir.mpp_cat_rings[0])
 
 
 # %%

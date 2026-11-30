@@ -2550,6 +2550,53 @@ def test_mpp_cat_rings_have_no_entry_for_a_single_ancilla() -> None:
     assert stim_text_to_ir("MPP Z0*Z1*Z2").mpp_cat_rings == {}
 
 
+# Qubits 0 to 3 go around a square.
+_SQUARE_COORDS = "QUBIT_COORDS(0, 2) 0\nQUBIT_COORDS(2, 2) 1\nQUBIT_COORDS(2, 0) 2\nQUBIT_COORDS(0, 0) 3\n"
+
+
+def test_cat_nodes_lie_halfway_between_the_single_ancilla_and_their_data_nodes() -> None:
+    single = stim_text_to_ir(_SQUARE_COORDS + "MPP Z0*Z1*Z2*Z3")
+    center = np.array(single.graph.coordinates[single.record_to_node[0]])
+    ir = stim_text_to_ir(_SQUARE_COORDS + "MPP[ancilla=cat] Z0*Z1*Z2*Z3")
+    coordinates = ir.graph.coordinates
+
+    assert len(ir.mpp_legs[0]) == 4
+    for cat_node, data in ir.mpp_legs[0]:
+        assert np.allclose(coordinates[cat_node], (center + coordinates[data]) / 2)
+
+
+def test_cat_connectors_lie_a_third_of_the_way_to_the_next_cat_node() -> None:
+    ir = stim_text_to_ir(_SQUARE_COORDS + "MPP[ancilla=cat] Z0*Z1*Z2*Z3")
+    coordinates = {node: np.array(coordinate) for node, coordinate in ir.graph.coordinates.items()}
+    ring = ir.mpp_cat_rings[0]
+
+    for position, connector in enumerate(ring.connectors):
+        cat_node, next_cat_node = ring.cat_nodes[position], ring.cat_nodes[(position + 1) % 4]
+        expected = coordinates[cat_node] + (coordinates[next_cat_node] - coordinates[cat_node]) / 3
+        assert np.allclose(coordinates[connector], expected)
+
+
+def _is_on_segment(point: NDArray[np.float64], start: NDArray[np.float64], end: NDArray[np.float64]) -> bool:
+    offset, span = point - start, end - start
+    along = float(offset @ span) / float(span @ span)
+    return 0.0 <= along <= 1.0 and np.allclose(offset, along * span)
+
+
+# The targets go around the square, or cross it between the second and third target.
+@pytest.mark.parametrize("targets", ["Z0*Z1*Z2*Z3", "Z0*Z1*Z3*Z2"])
+def test_no_cat_ring_node_is_drawn_on_an_edge_that_does_not_end_at_it(targets: str) -> None:
+    ir = stim_text_to_ir(_SQUARE_COORDS + f"MPP[ancilla=cat] {targets}")
+    coordinates = {node: np.array(coordinate) for node, coordinate in ir.graph.coordinates.items()}
+    ring = ir.mpp_cat_rings[0]
+    ring_nodes = (*ring.cat_nodes, *ring.connectors)
+
+    assert len({tuple(coordinates[node]) for node in ring_nodes}) == len(ring_nodes)
+    for edge in (*ring.edges, *ir.mpp_legs[0]):
+        start, end = (coordinates[node] for node in edge)
+        for node in set(ring_nodes) - set(edge):
+            assert not _is_on_segment(coordinates[node], start, end), (node, edge)
+
+
 def test_mpp_cat_rings_pair_each_flag_check_with_its_product_across_blocks() -> None:
     text = "R 0 1 2 3\nTICK\nMPP[ancilla=cat] Z0*Z1*Z2*Z3\nTICK\nMPP Z0*Z1\nTICK\nMPP[ancilla=cat] Z3*Z2*Z1"
     ir = stim_text_to_ir(text)

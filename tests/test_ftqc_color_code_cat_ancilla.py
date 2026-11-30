@@ -7,9 +7,12 @@ from itertools import combinations
 from operator import itemgetter
 from typing import TYPE_CHECKING, Literal
 
+import matplotlib as mpl
+import matplotlib.pyplot as plt
 import numpy as np
 import pytest
 import stim
+from matplotlib.collections import LineCollection, PathCollection
 
 from examples.ftqc._support.color_code import (
     cat_node_chains,
@@ -19,13 +22,18 @@ from examples.ftqc._support.color_code import (
     random_cz_order,
     triangular_color_code,
 )
+from examples.ftqc._support.color_code_layout import plot_product_layer
 from examples.ftqc._support.fault_distance import drop_detectors, error_mechanisms, fault_distance_bounds
 from graphqomb.stim_glue import CAT_FLAG_TAG, flag_detector_indices, stim_circuit_to_ir, stim_circuit_to_pattern
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
 
+    from matplotlib.axes import Axes
+
     from graphqomb.stim_glue import StimImportIR
+
+mpl.use("Agg")
 
 
 @pytest.mark.parametrize("distance", [3, 5, 7])
@@ -337,3 +345,104 @@ def test_pattern_with_cz_order_rejects_an_incomplete_order() -> None:
         pattern_with_cz_order(ir, sorted(ir.graph.edges)[1:])
     with pytest.raises(ValueError, match="every graph edge exactly once"):
         pattern_with_cz_order(ir, [*sorted(ir.graph.edges), next(iter(ir.graph.edges))])
+
+
+def _layer_of_record(ir: StimImportIR, record: int) -> dict[int, tuple[float, float]]:
+    """XY coordinate of every graph node in the layer of a record node."""
+    coordinates = ir.graph.coordinates
+    layer = coordinates[ir.record_to_node[record]][2]
+    return {node: (coordinate[0], coordinate[1]) for node, coordinate in coordinates.items() if coordinate[2] == layer}
+
+
+def _drawn_nodes(ax: Axes) -> dict[str, set[tuple[float, float]]]:
+    """Drawn node positions by legend label."""
+    return {
+        str(collection.get_label()): {(float(x), float(y)) for x, y in np.asarray(collection.get_offsets())}
+        for collection in ax.collections
+        if isinstance(collection, PathCollection)
+    }
+
+
+def _drawn_edges(ax: Axes) -> dict[str, list[frozenset[tuple[float, float]]]]:
+    """Drawn edges by legend label, each as its two end positions."""
+    return {
+        str(collection.get_label()): [
+            frozenset((float(x), float(y)) for x, y in segment) for segment in collection.get_segments()
+        ]
+        for collection in ax.collections
+        if isinstance(collection, LineCollection)
+    }
+
+
+@pytest.mark.parametrize(("kind", "num_nodes", "num_edges"), [("single", 10, 12), ("cat", 31, 36)])
+def test_plot_product_layer_draws_one_layer_of_the_graph_at_its_coordinates(
+    kind: Literal["single", "cat"], num_nodes: int, num_edges: int
+) -> None:
+    ir = stim_circuit_to_ir(memory_circuit(triangular_color_code(3), 2), mpp_ancilla=kind)
+    layer = _layer_of_record(ir, 0)
+    _, ax = plt.subplots()
+
+    plot_product_layer(ax, ir, 0)
+
+    # The outline of the record nodes is drawn over their markers.
+    nodes = _drawn_nodes(ax)
+    drawn_nodes = [position for role, positions in nodes.items() if role != "record node" for position in positions]
+    drawn_edges = [edge for edges in _drawn_edges(ax).values() for edge in edges]
+    assert len(layer) == num_nodes
+    assert sorted(drawn_nodes) == sorted(layer.values())
+    assert len(drawn_edges) == num_edges
+    assert set(drawn_edges) == {
+        frozenset((layer[first], layer[second])) for first, second in ir.graph.edges if {first, second} <= set(layer)
+    }
+    assert nodes["record node"] == {layer[ir.record_to_node[record]] for record in (0, 1, 2)}
+    assert {text.get_text() for text in ax.texts} == {str(node) for node in layer}
+    plt.close("all")
+
+
+def test_plot_product_layer_draws_each_ring_node_in_the_style_of_its_role() -> None:
+    ir = stim_circuit_to_ir(memory_circuit(triangular_color_code(3), 2), mpp_ancilla="cat")
+    layer = _layer_of_record(ir, 0)
+    rings = [ring for ring in ir.mpp_cat_rings.values() if ring.flag_node in layer]
+    legs = [leg for record, ring in ir.mpp_cat_rings.items() if ring in rings for leg in ir.mpp_legs[record]]
+    _, ax = plt.subplots()
+
+    plot_product_layer(ax, ir, 0)
+
+    nodes, edges = _drawn_nodes(ax), _drawn_edges(ax)
+    assert len(rings) == 3
+    assert nodes["cat node"] == {layer[node] for ring in rings for node in ring.cat_nodes}
+    assert nodes["connector"] == {layer[node] for ring in rings for node in ring.connectors[:-1]}
+    assert nodes["flag connector"] == {layer[ring.flag_node] for ring in rings}
+    assert nodes["data node"] == {layer[data] for _, data in legs}
+    assert set(edges["leg"]) == {frozenset((layer[cat_node], layer[data])) for cat_node, data in legs}
+    assert set(edges["ring edge"]) == {
+        frozenset((layer[first], layer[second])) for ring in rings for first, second in ring.edges
+    }
+    assert nodes["record node"] == {layer[ring.cat_nodes[-1]] for ring in rings}
+    legend = ax.get_legend()
+    assert legend is not None
+    assert [text.get_text() for text in legend.get_texts()] == [
+        "leg",
+        "ring edge",
+        "data node",
+        "cat node",
+        "connector",
+        "flag connector",
+        "record node",
+    ]
+    plt.close("all")
+
+
+def test_plot_product_layer_names_a_single_ancilla_and_can_omit_the_node_labels() -> None:
+    ir = stim_circuit_to_ir(memory_circuit(triangular_color_code(3), 2), mpp_ancilla="single")
+    layer = _layer_of_record(ir, 0)
+    _, ax = plt.subplots()
+
+    plot_product_layer(ax, ir, 0, node_labels=False)
+
+    nodes, edges = _drawn_nodes(ax), _drawn_edges(ax)
+    assert nodes["ancilla node"] == {layer[ir.record_to_node[record]] for record in (0, 1, 2)}
+    assert set(nodes) == {"data node", "ancilla node", "record node"}
+    assert set(edges) == {"leg"}
+    assert not ax.texts
+    plt.close("all")

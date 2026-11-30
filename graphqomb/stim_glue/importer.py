@@ -2187,33 +2187,43 @@ def _split_ancilla_into_cat(
     deterministic corrected record, which flags a single fault on the wire.
     A fault on a cat node then reaches at most one data leg.
 
+    Every cat node, the original ancilla included, is placed halfway between
+    the coordinate of the ancilla and its data node. Connector :math:`c_i` is
+    placed a third of the way from :math:`a_i` to the next cat node, so two
+    connectors that cross the ring do not share a coordinate. Nodes without
+    the coordinates this needs get none, and the ancilla then keeps its own.
+
     Returns
     -------
     `MppCatRing`
         The cat node of each leg and the connectors, the last of which closes the ring.
     """
     coordinates = graph.coordinates
-    center = coordinates.get(ancilla)
     x_basis = AxisMeasBasis(Axis.X, Sign.PLUS)
 
-    def toward(node: int, fraction: float) -> tuple[float, ...] | None:
-        target = coordinates.get(node)
-        if center is None or target is None or len(center) != len(target):
+    def between(
+        start: tuple[float, ...] | None, end: tuple[float, ...] | None, fraction: float
+    ) -> tuple[float, ...] | None:
+        if start is None or end is None or len(start) != len(end):
             return None
-        return tuple(c + fraction * (t - c) for c, t in zip(center, target, strict=True))
+        return tuple(s + fraction * (e - s) for s, e in zip(start, end, strict=True))
 
+    positions = [between(coordinates.get(ancilla), coordinates.get(leg), 0.5) for leg in legs]
     cat_nodes: list[int] = []
-    for leg in legs[:-1]:
-        cat_node = graph.add_node(coordinate=toward(leg, 0.5))
+    for leg, coordinate in zip(legs[:-1], positions, strict=False):
+        cat_node = graph.add_node(coordinate=coordinate)
         graph.assign_meas_basis(cat_node, x_basis)
         graph.remove_edge(ancilla, leg)
         graph.add_edge(cat_node, leg)
         cat_nodes.append(cat_node)
     cat_nodes.append(ancilla)
+    if positions[-1] is not None:
+        graph.set_coordinate(ancilla, positions[-1])
     connectors: list[int] = []
     for position, left in enumerate(cat_nodes):
-        right = cat_nodes[(position + 1) % len(cat_nodes)]
-        connector = graph.add_node(coordinate=toward(legs[position], 0.25))
+        following = (position + 1) % len(cat_nodes)
+        right = cat_nodes[following]
+        connector = graph.add_node(coordinate=between(positions[position], positions[following], 1 / 3))
         graph.assign_meas_basis(connector, x_basis)
         graph.add_edge(connector, left)
         graph.add_edge(connector, right)
